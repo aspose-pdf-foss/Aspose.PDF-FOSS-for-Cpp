@@ -1,53 +1,44 @@
 // foundation/jbig2 — JBIG2 decoder per ITU-T T.88 (PDF /JBIG2Decode).
 //
-// Scope: segment-header parser + MQ arithmetic coder (T.82 Annex E)
-// + arithmetic-coded generic region (T.88 §6.2, GBTEMPLATE 0/1/2/3)
-// + symbol dictionary (§6.5) + text region (§6.4) + generic
-// refinement region (§6.3) with the refine/aggregate symbol coding
-// (SDREFAGG, §6.5.8.2) and per-instance text-region refinement
-// (SBREFINE, §6.4.11) built on it. Huffman-coded variants, pattern
-// /halftone regions, and standalone refinement-region segments are
-// out of scope and throw with a precise message; see
-// the project spec for the full scope notes.
+// Decodes the embedded-stream form PDF uses (no file header; the
+// /JBIG2Globals segments first, then the page's segments):
+//   - generic regions, arithmetic (GBTEMPLATE 0-3, AT pixels, TPGDON)
+//     and MMR (T.6), including the unknown-length form of an immediate
+//     generic region (§7.2.7);
+//   - generic refinement regions (§6.3), standalone and inside symbol
+//     dictionaries and text regions;
+//   - symbol dictionaries (§6.5) and text regions (§6.4), arithmetic and
+//     Huffman coded, with refinement/aggregate coding;
+//   - pattern dictionaries (§6.7) and halftone regions (§6.6);
+//   - standard Huffman tables B.1-B.15 and custom tables (§7.4.13);
+//   - intermediate regions (kept for later refinement), all region
+//     combination operators, page striping with an unknown page height
+//     and end-of-stripe segments (§7.4.8/§7.4.10).
+// A stream that carries several pages decodes its first page.
 //
 // Algorithm sources:
-//   - MQ decoder: T.82 §E.1 (INITDEC, BYTEIN, RENORMD, DECODE
-//     procedures; spec form, no PDFium-style C-inversion
-//     optimisation)
-//   - QE / NMPS / NLPS / SWITCH tables: T.82 §E.2.4 Table E.1
-//     (47-entry probability estimation tables, public domain
-//     since 1993; cross-validated against the OpenJPEG and
-//     PDFium copies in the wild)
-//   - Segment header layout: T.88 §7.2 (BE multi-byte fields,
-//     1-byte page association in PDF embedded form)
-//   - Generic region: T.88 §6.2.5 (GBTEMPLATE 0/1/2/3 context
-//     templates, Tables 5–8) and §6.2.5.4 (TPGD prediction)
-//
-// No GBMMR (generic-region MMR variant) decoder in v1 — the
-// spec routes those to the CCITT G4 path, but the dependency
-// adapter is non-trivial and our gate corpus uses arithmetic-
-// coded generic regions only.
+//   - MQ decoder: T.88 Annex E (identical to T.82 §E.1).
+//   - Context templates: T.88 §6.2.5.3 (generic), §6.3.5.3 (refinement).
+//   - Arithmetic integer decoding: T.88 Annex A.
+//   - Huffman tables and code assignment: T.88 Annex B.
 
 #include "jbig2.hpp"
 
+#include "ccitt.hpp"
+
+#include <algorithm>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace foundation::jbig2 {
 
 namespace {
-
-// --- T.82 Annex E Table E.1 + T.88 §6.2.5.3 Tables 5-8 ---
-//
-// MQ probability estimation tables (47 states) and per-template
-// generic-region neighbourhood layouts live in jbig2_data.inc,
-// generated from the project spec. Body
-// never bakes in spec data inline.
-//
-// QeEntry is declared here so the included file can reference it.
 
 struct QeEntry {
     std::uint16_t qe;
@@ -58,33 +49,58 @@ struct QeEntry {
 
 #include "jbig2_data.inc"
 
-// --- MQ Decoder (T.82 §E.1) ---
-//
-// State variables follow spec naming exactly so the algorithm
-// is line-by-line auditable against T.82 §E.1.1 / §E.1.2 /
-// §E.1.4 / §E.1.5.
+}
+
+namespace {
+
+[[noreturn]] void Fail(const std::string& what) {
+    throw std::invalid_argument("jbig2: " + what);
+}
+
+std::uint32_t ReadU32BE(const std::byte* p) {
+    return (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 24) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 16) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2])) <<  8) |
+           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[3])) <<  0);
+}
+
+std::uint16_t ReadU16BE(const std::byte* p) {
+    return static_cast<std::uint16_t>(
+        (std::to_integer<std::uint8_t>(p[0]) << 8) | std::to_integer<std::uint8_t>(p[1]));
+}
+
+std::uint8_t U8(std::span<const std::byte> s, std::size_t i) {
+    if (i >= s.size()) Fail("truncated segment data");
+    return std::to_integer<std::uint8_t>(s[i]);
+}
+
+std::uint32_t U32(std::span<const std::byte> s, std::size_t i) {
+    if (i + 4 > s.size()) Fail("truncated segment data");
+    return ReadU32BE(s.data() + i);
+}
+
+std::uint16_t U16(std::span<const std::byte> s, std::size_t i) {
+    if (i + 2 > s.size()) Fail("truncated segment data");
+    return ReadU16BE(s.data() + i);
+}
+
+// --- MQ decoder (T.88 Annex E) ---
+
 struct MQState {
-    std::uint8_t  mps;    // 0 or 1, the more probable symbol
-    std::uint8_t  index;  // QE table state, 0..46
+    std::uint8_t mps = 0;    // the more probable symbol
+    std::uint8_t index = 0;  // Qe table state, 0..46
 };
 
 class MQDecoder {
 public:
+    MQDecoder() = default;
+    explicit MQDecoder(std::span<const std::byte> input) { Init(input); }
+
+    // INITDEC (Figure E.20).
     void Init(std::span<const std::byte> input) {
         p_ = input.data();
         end_ = p_ + input.size();
-        // T.82 §E.1.1 INITDEC:
-        //   B = first byte, C = B << 16, BYTEIN, C = C << 7,
-        //   CT = CT - 7, A = 0x8000.
-        // BYTEIN consumes another byte and adjusts CT/C; we must
-        // be careful that BYTEIN doesn't run off the end on
-        // a tiny segment.
-        if (p_ < end_) {
-            b_ = std::to_integer<std::uint8_t>(*p_);
-            ++p_;
-        } else {
-            b_ = 0;
-        }
+        b_ = (p_ < end_) ? std::to_integer<std::uint8_t>(*p_++) : 0xFFu;
         c_ = static_cast<std::uint32_t>(b_) << 16;
         ByteIn();
         c_ <<= 7;
@@ -92,93 +108,63 @@ public:
         a_ = 0x8000;
     }
 
-    // T.82 §E.1.2 DECODE(CX). Returns the decoded bit (0/1) and
-    // mutates the GBSTATS entry at `state`.
-    std::uint8_t Decode(MQState& state) {
-        const QeEntry& qe = kQeTable[state.index];
+    // DECODE (Figure E.19) with MPS_EXCHANGE / LPS_EXCHANGE.
+    int Decode(MQState& s) {
+        const QeEntry& qe = kQeTable[s.index];
         a_ -= qe.qe;
-        std::uint32_t d;
+        int d;
         if ((c_ >> 16) < qe.qe) {
-            // LPS path: C is in the LPS sub-interval.
-            d = LpsExchange(state, qe);
+            if (a_ < qe.qe) {
+                d = s.mps;
+                s.index = qe.nmps;
+            } else {
+                d = 1 - s.mps;
+                if (qe.swtch) s.mps = static_cast<std::uint8_t>(1 - s.mps);
+                s.index = qe.nlps;
+            }
+            a_ = qe.qe;
             Renormalise();
         } else {
             c_ -= static_cast<std::uint32_t>(qe.qe) << 16;
             if ((a_ & 0x8000) == 0) {
-                d = MpsExchange(state, qe);
+                if (a_ < qe.qe) {
+                    d = 1 - s.mps;
+                    if (qe.swtch) s.mps = static_cast<std::uint8_t>(1 - s.mps);
+                    s.index = qe.nlps;
+                } else {
+                    d = s.mps;
+                    s.index = qe.nmps;
+                }
                 Renormalise();
             } else {
-                d = state.mps;
+                d = s.mps;
             }
         }
-        return static_cast<std::uint8_t>(d);
+        return d;
     }
 
 private:
-    // T.82 §E.1.3 LPS_EXCHANGE.
-    std::uint32_t LpsExchange(MQState& state, const QeEntry& qe) {
-        std::uint32_t d;
-        if (a_ < qe.qe) {
-            // The "true" LPS is now in the smaller half — output
-            // MPS instead and switch states up.
-            d = state.mps;
-            state.index = qe.nmps;
-        } else {
-            d = 1u - state.mps;
-            if (qe.swtch) state.mps = static_cast<std::uint8_t>(1u - state.mps);
-            state.index = qe.nlps;
-        }
-        a_ = qe.qe;
-        return d;
-    }
-
-    // T.82 §E.1.3 MPS_EXCHANGE.
-    std::uint32_t MpsExchange(MQState& state, const QeEntry& qe) {
-        std::uint32_t d;
-        if (a_ < qe.qe) {
-            d = 1u - state.mps;
-            if (qe.swtch) state.mps = static_cast<std::uint8_t>(1u - state.mps);
-            state.index = qe.nlps;
-        } else {
-            d = state.mps;
-            state.index = qe.nmps;
-        }
-        return d;
-    }
-
-    // T.82 §E.1.4 BYTEIN — fetch the next byte, handling 0xFF
-    // stuffing.
+    // BYTEIN (Figure E.22), with 0xFF stuffing.
     void ByteIn() {
-        // Look-ahead for FF-stuffing detection.
         if (b_ == 0xFFu) {
-            // Peek next byte WITHOUT consuming.
-            std::uint8_t b1 = (p_ < end_)
-                ? std::to_integer<std::uint8_t>(*p_) : 0xFFu;
+            const std::uint8_t b1 = (p_ < end_) ? std::to_integer<std::uint8_t>(*p_) : 0xFFu;
             if (b1 > 0x8Fu) {
-                // End-of-data marker — stuff zeros into C.
                 c_ += 0xFF00u;
                 ct_ = 8;
             } else {
-                // Stuffed FF — consume next byte.
                 b_ = b1;
-                if (p_ < end_) ++p_;
+                ++p_;
                 c_ += static_cast<std::uint32_t>(b_) << 9;
                 ct_ = 7;
             }
         } else {
-            // Normal byte fetch.
-            if (p_ < end_) {
-                b_ = std::to_integer<std::uint8_t>(*p_);
-                ++p_;
-            } else {
-                b_ = 0xFFu;  // pad with FF when stream exhausted
-            }
+            b_ = (p_ < end_) ? std::to_integer<std::uint8_t>(*p_++) : 0xFFu;
             c_ += static_cast<std::uint32_t>(b_) << 8;
             ct_ = 8;
         }
     }
 
-    // T.82 §E.1.5 RENORMD.
+    // RENORMD (Figure E.21).
     void Renormalise() {
         do {
             if (ct_ == 0) ByteIn();
@@ -188,512 +174,51 @@ private:
         } while ((a_ & 0x8000) == 0);
     }
 
-    std::uint32_t c_ = 0;
-    std::uint32_t a_ = 0;
-    std::uint32_t ct_ = 0;
-    std::uint8_t  b_ = 0;
+    std::uint32_t c_ = 0, a_ = 0;
+    int ct_ = 0;
+    std::uint8_t b_ = 0;
     const std::byte* p_ = nullptr;
     const std::byte* end_ = nullptr;
 };
 
-
-// --- Bitmap accessors ---
-//
-// The page bitmap is packed MSB-first per scanline at
-// row_bytes = (width + 7) / 8 bytes per row. Bit polarity
-// follows JBIG2: 1 = black, 0 = white. Out-of-bounds reads
-// return 0 (the spec's "virtual white" convention for pixels
-// outside the image, T.88 §6.2.5.3).
-
-inline int GetPixel(const std::vector<std::byte>& bm,
-                    int width, int height,
-                    int x, int y) {
-    if (x < 0 || x >= width) return 0;
-    if (y < 0 || y >= height) return 0;
-    const int row_bytes = (width + 7) / 8;
-    const std::size_t idx =
-        static_cast<std::size_t>(y) * row_bytes
-        + static_cast<std::size_t>(x / 8);
-    const auto byte = std::to_integer<std::uint8_t>(bm[idx]);
-    return (byte >> (7 - (x % 8))) & 1;
-}
-
-inline void SetPixel(std::vector<std::byte>& bm,
-                     int width, int /*height*/,
-                     int x, int y, int bit) {
-    const int row_bytes = (width + 7) / 8;
-    const std::size_t idx =
-        static_cast<std::size_t>(y) * row_bytes
-        + static_cast<std::size_t>(x / 8);
-    const auto byte = std::to_integer<std::uint8_t>(bm[idx]);
-    const std::uint8_t mask = 1u << (7 - (x % 8));
-    const std::uint8_t out = bit
-        ? static_cast<std::uint8_t>(byte | mask)
-        : static_cast<std::uint8_t>(byte & ~mask);
-    bm[idx] = std::byte{out};
-}
-
-
-// --- Generic region context build (T.88 §6.2.5.3) ---
-//
-// GBTEMPLATE 0..3 neighbourhood layouts (kGT0..kGT3) and the
-// per-template kTemplates table live in jbig2_data.inc, included
-// above. Each kGTn slot is a {dx, dy, adaptive} record; adaptive
-// = -1 means a fixed offset, adaptive in 0..3 means use the
-// segment's GBAT[adaptive] pair (defaults from the template's
-// default_gbat back-fill).
-
-// Build the context word at (x, y) for the given template by
-// iterating its slot list. T.88 §6.2.5.3.
-std::uint32_t BuildContext(int gbtemplate,
-                           const std::vector<std::byte>& bm,
-                           int width, int height,
-                           int x, int y,
-                           const std::int8_t* gbat /* 8 bytes */) {
-    if (gbtemplate < 0 || gbtemplate > 3) {
-        throw std::invalid_argument(
-            "jbig2: invalid GBTEMPLATE (must be 0..3)");
-    }
-    const GbtTemplate& tmpl = kTemplates[gbtemplate];
-    std::uint32_t cx = 0;
-    for (int b = 0; b < tmpl.bit_count; ++b) {
-        const GbtSlot& slot = tmpl.bits[b];
-        std::uint8_t pv;
-        if (slot.adaptive >= 0) {
-            pv = GetPixel(bm, width, height,
-                          x + gbat[slot.adaptive * 2],
-                          y + gbat[slot.adaptive * 2 + 1]);
-        } else {
-            pv = GetPixel(bm, width, height, x + slot.dx, y + slot.dy);
-        }
-        cx |= static_cast<std::uint32_t>(pv) << b;
-    }
-    return cx;
-}
-
-int ContextWidthFor(int gbtemplate) {
-    if (gbtemplate < 0 || gbtemplate > 3) return 16;
-    return kTemplates[gbtemplate].bit_count;
-}
-
-
-// --- Generic region decoder (T.88 §6.2) ---
-//
-// Decode `region_data` into the page bitmap at offset (rx, ry)
-// using the given width, height, GBTEMPLATE, GBAT, and TPGDON
-// flag. The page bitmap is mutated in place.
-void DecodeGenericRegion(std::span<const std::byte> region_data,
-                         int gbtemplate, bool tpgdon,
-                         const std::int8_t* gbat,
-                         std::vector<std::byte>& bitmap,
-                         int page_width, int page_height,
-                         int region_width, int region_height,
-                         int rx, int ry) {
-    if (region_width <= 0 || region_height <= 0) return;
-
-    const int ctx_width = ContextWidthFor(gbtemplate);
-    const std::size_t stats_size = std::size_t{1} << ctx_width;
-    std::vector<MQState> stats(stats_size);
-    // Default-initialised to {mps=0, index=0}.
-
-    MQDecoder mq;
-    mq.Init(region_data);
-
-    // TPGD state — when TPGDON is set, each row may be decoded
-    // by COPYING the previous row instead of running the
-    // arithmetic loop. The "skip-the-row" decision is itself
-    // arithmetic-decoded against a fixed context constant.
-    bool ltp = false;
-    MQState tpgd_state{};
-
-    for (int y = 0; y < region_height; ++y) {
-        if (tpgdon) {
-            // T.88 §6.2.5.4: decode the SLTP bit at the
-            // template-specific TPGD context.
-            const std::uint32_t tpgd_cx = kTemplates[gbtemplate].sltp_ctx;
-            // Allocate the TPGD state as a single MQState — it
-            // shares no storage with the main GBSTATS array,
-            // mirroring the "separate TPGD context state"
-            // rule of T.88.
-            std::uint8_t sltp = mq.Decode(tpgd_state);
-            (void)tpgd_cx;  // SLTP context bits aren't used as
-                            // an index into stats — we use a
-                            // dedicated MQState above.
-            if (sltp) ltp = !ltp;
-        }
-
-        if (ltp) {
-            // Copy previous row — but ONLY if there is one.
-            // First row with LTP set duplicates whatever the
-            // initial bitmap row holds, which is zero-initialised.
-            if (y > 0) {
-                const int row_bytes = (page_width + 7) / 8;
-                const std::size_t src_row =
-                    static_cast<std::size_t>(ry + y - 1) * row_bytes;
-                const std::size_t dst_row =
-                    static_cast<std::size_t>(ry + y) * row_bytes;
-                std::memcpy(bitmap.data() + dst_row,
-                            bitmap.data() + src_row,
-                            row_bytes);
-            }
-            continue;
-        }
-
-        // Per-pixel arithmetic decode.
-        for (int x = 0; x < region_width; ++x) {
-            const int abs_x = rx + x;
-            const int abs_y = ry + y;
-            const std::uint32_t cx =
-                BuildContext(gbtemplate, bitmap,
-                             page_width, page_height,
-                             abs_x, abs_y, gbat);
-            const std::uint8_t bit = mq.Decode(stats[cx]);
-            if (bit) SetPixel(bitmap, page_width, page_height,
-                              abs_x, abs_y, 1);
-        }
-    }
-}
-
-
-// --- Segment header parser (T.88 §7.2) ---
-//
-// Embedded JBIG2 (PDF /JBIG2Decode) uses 1-byte segment_page_
-// association, no JBIG2 file header. Only segment types 38
-// (immediate generic region), 39 (immediate lossless generic
-// region), 48 (page info), 49 (end of page), 51 (end of file)
-// are recognised in v1.
-
-struct SegmentHeader {
-    std::uint32_t segment_number;
-    std::uint8_t  segment_type;
-    std::uint32_t data_length;
-    std::uint8_t  page_association;
-    std::vector<std::uint32_t> referred_to;  // referred-to segment numbers
-    std::size_t   header_bytes;  // total header size for cursor
-};
-
-std::uint32_t ReadU32BE(const std::byte* p) {
-    return (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 24) |
-           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1])) << 16) |
-           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[2])) <<  8) |
-           (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[3])) <<  0);
-}
-
-SegmentHeader ParseSegmentHeader(const std::byte* p, const std::byte* end) {
-    const std::byte* const start = p;
-    if (end - p < 11) {
-        throw std::invalid_argument(
-            "jbig2: truncated segment header (need ≥ 11 bytes)");
-    }
-    SegmentHeader h{};
-    h.segment_number = ReadU32BE(p);
-    p += 4;
-
-    const std::uint8_t flags = std::to_integer<std::uint8_t>(*p);
-    h.segment_type = flags & 0x3Fu;
-    const bool page_assoc_4 = (flags & 0x40u) != 0;
-    ++p;
-
-    // Referred-to segment count + retention flags (§7.2.4). For the
-    // short form (R ≤ 4) this is one byte: high 3 bits = R, low
-    // (R+1) bits = retention flags. R = 7 selects the long form.
-    if (p >= end) throw std::invalid_argument("jbig2: truncated ref-flags");
-    const std::uint8_t ref_byte = std::to_integer<std::uint8_t>(*p);
-    std::uint32_t ref_count = (ref_byte >> 5) & 0x07u;
-    if (ref_count == 7u) {
-        if (end - p < 4) throw std::invalid_argument("jbig2: truncated long ref count");
-        ref_count = ReadU32BE(p) & 0x1FFFFFFFu;
-        p += 4;
-        p += static_cast<std::size_t>((ref_count + 8) / 8);  // retention bytes
-    } else {
-        ++p;
-    }
-    if (ref_count > (1u << 20)) {
-        throw std::invalid_argument("jbig2: implausible referred-to count");
-    }
-
-    // Referred-to segment numbers — 1/2/4 bytes each by this
-    // segment's own number (§7.2.5).
-    const int ref_size = (h.segment_number <= 256) ? 1
-                       : (h.segment_number <= 65536) ? 2 : 4;
-    if (static_cast<std::size_t>(end - p) <
-        static_cast<std::size_t>(ref_size) * ref_count) {
-        throw std::invalid_argument("jbig2: truncated referred-to numbers");
-    }
-    h.referred_to.reserve(ref_count);
-    for (std::uint32_t i = 0; i < ref_count; ++i) {
-        std::uint32_t r = 0;
-        if (ref_size == 1) {
-            r = std::to_integer<std::uint8_t>(p[0]);
-        } else if (ref_size == 2) {
-            r = (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[0])) << 8)
-              |  static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(p[1]));
-        } else {
-            r = ReadU32BE(p);
-        }
-        h.referred_to.push_back(r);
-        p += ref_size;
-    }
-
-    // Page association — 1 or 4 bytes (§7.2.6).
-    if (end - p < (page_assoc_4 ? 4 : 1)) {
-        throw std::invalid_argument(
-            "jbig2: truncated segment header at page_association");
-    }
-    if (page_assoc_4) {
-        h.page_association = static_cast<std::uint8_t>(ReadU32BE(p));
-        p += 4;
-    } else {
-        h.page_association = std::to_integer<std::uint8_t>(*p);
-        ++p;
-    }
-
-    if (end - p < 4) throw std::invalid_argument("jbig2: truncated data length");
-    h.data_length = ReadU32BE(p);
-    p += 4;
-
-    if (h.data_length == 0xFFFFFFFFu) {
-        throw std::invalid_argument(
-            "jbig2: indefinite-length segments (data_length = "
-            "0xFFFFFFFF) are stripe-mode v3 territory, not "
-            "supported in v1/v2");
-    }
-
-    h.header_bytes = static_cast<std::size_t>(p - start);
-    return h;
-}
-
-
-// --- Page information segment (T.88 §7.4.8) ---
-//
-// 19-byte body: [4 BE width][4 BE height][4 BE x_res]
-//                [4 BE y_res][1 page_segment_flags][2 striping].
-
-struct PageInfo {
-    std::uint32_t width;
-    std::uint32_t height;
-    std::uint8_t  default_pixel_value;  // 0 or 1
-};
-
-PageInfo ParsePageInfo(std::span<const std::byte> body) {
-    if (body.size() < 19) {
-        throw std::invalid_argument(
-            "jbig2: page info segment too short (need ≥ 19 bytes)");
-    }
-    PageInfo p{};
-    p.width  = ReadU32BE(body.data() +  0);
-    p.height = ReadU32BE(body.data() +  4);
-    if (p.width == 0) {
-        throw std::invalid_argument("jbig2: page width = 0");
-    }
-    if (p.height == 0xFFFFFFFFu) {
-        throw std::invalid_argument(
-            "jbig2: indefinite page height not supported in v1");
-    }
-    if (p.height == 0) {
-        throw std::invalid_argument("jbig2: page height = 0");
-    }
-    const std::uint8_t flags = std::to_integer<std::uint8_t>(body[16]);
-    p.default_pixel_value = (flags >> 2) & 0x1u;
-    return p;
-}
-
-
-// --- Region segment data header (T.88 §6.2.4) ---
-//
-// 17-byte fixed header followed by a generic-region-specific
-// data header (1 byte flags + GBAT bytes).
-
-struct RegionHeader {
-    std::uint32_t width;
-    std::uint32_t height;
-    std::uint32_t x;
-    std::uint32_t y;
-    std::uint8_t  ext_combination_op;
-};
-
-RegionHeader ParseRegionHeader(std::span<const std::byte> body) {
-    if (body.size() < 17) {
-        throw std::invalid_argument(
-            "jbig2: region header too short (need ≥ 17 bytes)");
-    }
-    RegionHeader r{};
-    r.width  = ReadU32BE(body.data() +  0);
-    r.height = ReadU32BE(body.data() +  4);
-    r.x      = ReadU32BE(body.data() +  8);
-    r.y      = ReadU32BE(body.data() + 12);
-    r.ext_combination_op = std::to_integer<std::uint8_t>(body[16]);
-    return r;
-}
-
-
-// --- Generic region segment dispatch (T.88 §7.4.6 + §6.2) ---
-//
-// Body layout: 17-byte region header, 1-byte GBTEMPLATE flags,
-// 0 or 8 bytes GBAT (depending on GBTEMPLATE + GBMMR), then
-// the arithmetic-coded data.
-
-void DispatchGenericRegion(std::span<const std::byte> body,
-                           std::vector<std::byte>& bitmap,
-                           int page_width, int page_height) {
-    const RegionHeader rh = ParseRegionHeader(body);
-    if (body.size() < 18) {
-        throw std::invalid_argument(
-            "jbig2: generic region body too short (no flags byte)");
-    }
-    const std::uint8_t gflags = std::to_integer<std::uint8_t>(body[17]);
-    const bool   mmr        = (gflags >> 0) & 0x1u;
-    const int    gbtemplate = (gflags >> 1) & 0x3u;
-    const bool   tpgdon     = (gflags >> 3) & 0x1u;
-
-    if (mmr) {
-        throw std::invalid_argument(
-            "jbig2: GBMMR=1 generic regions (CCITT G4 inline) "
-            "not supported in v1 — could delegate to "
-            "foundation::ccitt but the gate corpus uses "
-            "arithmetic-coded streams only");
-    }
-
-    // GBAT: 8 bytes for GBTEMPLATE 0; 2 bytes (one pair) for
-    // GBTEMPLATE 1/2/3. Each pair is signed 8-bit (dx, dy).
-    std::int8_t gbat[8] = {0};
-    std::size_t cursor = 18;
-    if (gbtemplate == 0) {
-        if (body.size() < 18 + 8) {
-            throw std::invalid_argument(
-                "jbig2: GBTEMPLATE 0 needs 8 GBAT bytes");
-        }
-        for (int i = 0; i < 8; ++i) {
-            gbat[i] = static_cast<std::int8_t>(
-                std::to_integer<std::uint8_t>(body[cursor + i]));
-        }
-        cursor += 8;
-    } else {
-        if (body.size() < 18 + 2) {
-            throw std::invalid_argument(
-                "jbig2: GBTEMPLATE 1/2/3 needs 2 GBAT bytes");
-        }
-        for (int i = 0; i < 2; ++i) {
-            gbat[i] = static_cast<std::int8_t>(
-                std::to_integer<std::uint8_t>(body[cursor + i]));
-        }
-        cursor += 2;
-    }
-
-    // Arithmetic-coded body starts at `cursor`.
-    DecodeGenericRegion(body.subspan(cursor),
-                        gbtemplate, tpgdon, gbat,
-                        bitmap, page_width, page_height,
-                        static_cast<int>(rh.width),
-                        static_cast<int>(rh.height),
-                        static_cast<int>(rh.x),
-                        static_cast<int>(rh.y));
-}
-
-
-// ===================================================================
-// JBIG2 v2 — symbol dictionary (T.88 §6.5) + text region (§6.4)
-// ===================================================================
-
-// --- Arithmetic integer decoding (T.88 Annex A.2/A.3) ---
-//
-// Each IAx context bank sits on top of the MQ bit decoder. The
-// running PREV value selects the context; the value is built as a
-// sign bit, a unary-coded length class, then the magnitude bits.
-class ArithIntCtx {
-public:
-    // Returns false on the out-of-band sentinel (sign set, magnitude 0).
-    bool Decode(MQDecoder& mq, std::int32_t& out) {
-        std::uint32_t prev = 1;
-        auto bit = [&]() -> int {
-            const int d = mq.Decode(cx_[prev]);
-            if (prev < 256)
-                prev = (prev << 1) | static_cast<std::uint32_t>(d);
-            else
-                prev = ((((prev << 1) | static_cast<std::uint32_t>(d))
-                         & 511u) | 256u);
-            return d;
-        };
-        const int sign = bit();
-        int n;
-        std::int32_t offset;
-        if (bit() == 0)      { n = 2;  offset = 0;    }
-        else if (bit() == 0) { n = 4;  offset = 4;    }
-        else if (bit() == 0) { n = 6;  offset = 20;   }
-        else if (bit() == 0) { n = 8;  offset = 84;   }
-        else if (bit() == 0) { n = 12; offset = 340;  }
-        else                 { n = 32; offset = 4436; }
-        std::uint32_t value = 0;
-        for (int i = 0; i < n; ++i)
-            value = (value << 1) | static_cast<std::uint32_t>(bit());
-        const std::int64_t v = static_cast<std::int64_t>(value) + offset;
-        if (sign == 0) { out = static_cast<std::int32_t>(v); return true; }
-        if (v > 0)     { out = static_cast<std::int32_t>(-v); return true; }
-        return false;  // OOB
-    }
-
-private:
-    MQState cx_[512]{};
-};
-
-// IAID symbol-ID decoding (T.88 §6.5.8.2.3 / Annex A.3).
-class ArithIaidCtx {
-public:
-    explicit ArithIaidCtx(int sym_code_len)
-        : sym_code_len_(sym_code_len),
-          cx_(std::size_t{1} << (sym_code_len + 1)) {}
-    std::int32_t Decode(MQDecoder& mq) {
-        std::uint32_t prev = 1;
-        for (int i = 0; i < sym_code_len_; ++i) {
-            const int d = mq.Decode(cx_[prev]);
-            prev = (prev << 1) | static_cast<std::uint32_t>(d);
-        }
-        return static_cast<std::int32_t>(
-            prev - (std::uint32_t{1} << sym_code_len_));
-    }
-
-private:
-    int sym_code_len_;
-    std::vector<MQState> cx_;
-};
-
-// --- Bitmap with §8.2 combine operators (for symbols + regions) ---
+// --- Bitmaps (1 = black, MSB-first rows) ---
 
 struct Bitmap {
     int width = 0;
     int height = 0;
-    std::vector<std::byte> bits;  // ((width + 7) / 8) * height, MSB-first
+    std::vector<std::byte> bits;
     int stride() const { return (width + 7) / 8; }
 };
 
 Bitmap MakeBitmap(int w, int h, int fill) {
+    if (w < 0 || h < 0 || static_cast<std::int64_t>(w) * h > (std::int64_t{1} << 31)) {
+        Fail("bitmap too large");
+    }
     Bitmap b;
     b.width = w;
     b.height = h;
-    b.bits.assign(static_cast<std::size_t>((w + 7) / 8) * h,
+    b.bits.assign(static_cast<std::size_t>((w + 7) / 8) * static_cast<std::size_t>(h),
                   fill ? std::byte{0xFFu} : std::byte{0x00u});
     return b;
 }
 
-int BmGet(const Bitmap& b, int x, int y) {
+inline int BmGet(const Bitmap& b, int x, int y) {
     if (x < 0 || x >= b.width || y < 0 || y >= b.height) return 0;
-    const int sb = b.stride();
     const auto byte = std::to_integer<std::uint8_t>(
-        b.bits[static_cast<std::size_t>(y) * sb + x / 8]);
+        b.bits[static_cast<std::size_t>(y) * static_cast<std::size_t>(b.stride()) + static_cast<std::size_t>(x / 8)]);
     return (byte >> (7 - (x % 8))) & 1;
 }
 
-void BmSet(Bitmap& b, int x, int y, int v) {
-    const int sb = b.stride();
-    const std::size_t idx = static_cast<std::size_t>(y) * sb + x / 8;
+inline void BmSet(Bitmap& b, int x, int y, int v) {
+    const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(b.stride()) + static_cast<std::size_t>(x / 8);
     const auto byte = std::to_integer<std::uint8_t>(b.bits[idx]);
-    const std::uint8_t mask = 1u << (7 - (x % 8));
-    b.bits[idx] = std::byte{static_cast<std::uint8_t>(
-        v ? (byte | mask) : (byte & ~mask))};
+    const std::uint8_t mask = static_cast<std::uint8_t>(0x80u >> (x % 8));
+    b.bits[idx] = std::byte{static_cast<std::uint8_t>(v ? (byte | mask) : (byte & ~mask))};
 }
 
-// Combine src into dst at (dx, dy). op: 0=OR 1=AND 2=XOR 3=XNOR (§8.2).
-void CombineBitmap(Bitmap& dst, const Bitmap& src, int dx, int dy, int op) {
+// Combine `src` into `dst` at (dx, dy) — §6.4.5 / §7.4.8.5 combination
+// operators: 0 OR, 1 AND, 2 XOR, 3 XNOR, 4 REPLACE.
+void Combine(Bitmap& dst, const Bitmap& src, int dx, int dy, int op) {
     for (int y = 0; y < src.height; ++y) {
         const int ty = dy + y;
         if (ty < 0 || ty >= dst.height) continue;
@@ -703,625 +228,1307 @@ void CombineBitmap(Bitmap& dst, const Bitmap& src, int dx, int dy, int op) {
             const int s = BmGet(src, x, y);
             const int d = BmGet(dst, tx, ty);
             int r;
-            switch (op & 3) {
-                case 0:  r = d | s; break;
-                case 1:  r = d & s; break;
-                case 2:  r = d ^ s; break;
-                default: r = (d ^ s) ? 0 : 1; break;  // XNOR
+            switch (op) {
+                case 0: r = d | s; break;
+                case 1: r = d & s; break;
+                case 2: r = d ^ s; break;
+                case 3: r = (d ^ s) ? 0 : 1; break;
+                default: r = s; break;
             }
             BmSet(dst, tx, ty, r);
         }
     }
 }
 
-// Decode one standalone generic bitmap reusing an EXISTING mq + stats
-// (symbol dictionaries share the GB context bank across symbols).
-Bitmap DecodeGenericBitmap(MQDecoder& mq, std::vector<MQState>& stats,
-                           int gbtemplate, const std::int8_t* gbat,
-                           int w, int h) {
+// --- Generic region decoding (§6.2) ---
+
+struct GenericParams {
+    bool mmr = false;
+    int gbtemplate = 0;
+    bool tpgdon = false;
+    std::int8_t gbat[8] = {0};
+};
+
+std::uint32_t GenericContext(const Bitmap& bm, int x, int y, int gbtemplate, const std::int8_t* gbat) {
+    const GbtTemplate& tmpl = kTemplates[gbtemplate];
+    std::uint32_t cx = 0;
+    for (int b = 0; b < tmpl.bit_count; ++b) {
+        const GbtSlot& slot = tmpl.bits[b];
+        const int px = slot.adaptive >= 0 ? x + gbat[slot.adaptive * 2] : x + slot.dx;
+        const int py = slot.adaptive >= 0 ? y + gbat[slot.adaptive * 2 + 1] : y + slot.dy;
+        cx |= static_cast<std::uint32_t>(BmGet(bm, px, py)) << b;
+    }
+    return cx;
+}
+
+std::size_t GenericContextSize(int gbtemplate) { return std::size_t{1} << kTemplates[gbtemplate].bit_count; }
+
+// Arithmetic generic decoding (§6.2.5) on a caller-owned decoder and
+// statistics, so symbol dictionaries and gray-scale planes can share them.
+Bitmap DecodeGenericArith(MQDecoder& mq, std::vector<MQState>& stats, const GenericParams& p, int w, int h) {
     Bitmap bm = MakeBitmap(w, h, 0);
+    int ltp = 0;
+    const std::uint32_t sltp = kTemplates[p.gbtemplate].sltp_ctx;
     for (int y = 0; y < h; ++y) {
+        if (p.tpgdon) {
+            ltp ^= mq.Decode(stats[sltp]);
+            if (ltp) {
+                // Typical prediction: the row repeats the one above.
+                if (y > 0) {
+                    std::memcpy(bm.bits.data() + static_cast<std::size_t>(y) * bm.stride(),
+                                bm.bits.data() + static_cast<std::size_t>(y - 1) * bm.stride(),
+                                static_cast<std::size_t>(bm.stride()));
+                }
+                continue;
+            }
+        }
         for (int x = 0; x < w; ++x) {
-            const std::uint32_t cx =
-                BuildContext(gbtemplate, bm.bits, w, h, x, y, gbat);
-            if (mq.Decode(stats[cx])) SetPixel(bm.bits, w, h, x, y, 1);
+            if (mq.Decode(stats[GenericContext(bm, x, y, p.gbtemplate, p.gbat)])) BmSet(bm, x, y, 1);
         }
     }
     return bm;
 }
 
-// --- Generic refinement region (T.88 §6.3) ---
-//
-// Refines a `reference` bitmap (offset by (dx, dy)) into a w×h
-// output, reusing an existing MQ decoder and a refinement context
-// bank `gr` (shared across the refined symbols of one dictionary or
-// text region). GRTEMPLATE 0 builds a 13-bit context (two adaptive
-// pixels: GRAT[0] in the output plane, GRAT[1] in the reference);
-// GRTEMPLATE 1 builds a fixed 10-bit context (no adaptive pixels).
-// The neighbourhood layouts are T.88 §6.3.5.3.
+Bitmap DecodeMmrBitmap(std::span<const std::byte> data, int w, int h, std::size_t* consumed) {
+    Bitmap bm;
+    bm.width = w;
+    bm.height = h;
+    if (w <= 0 || h <= 0) {
+        if (consumed) *consumed = 0;
+        bm.bits.clear();
+        return bm;
+    }
+    if (data.empty()) {
+        if (consumed) *consumed = 0;
+        return MakeBitmap(w, h, 0);
+    }
+    bm.bits = foundation::ccitt::DecodeMmr(data, static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), consumed);
+    return bm;
+}
 
-std::uint32_t RefinementContext0(const Bitmap& img, const Bitmap& ref,
-                                 int dx, int dy, const std::int8_t* grat,
-                                 int x, int y) {
+Bitmap DecodeGenericRegion(std::span<const std::byte> data, const GenericParams& p, int w, int h) {
+    if (p.mmr) return DecodeMmrBitmap(data, w, h, nullptr);
+    MQDecoder mq(data);
+    std::vector<MQState> stats(GenericContextSize(p.gbtemplate));
+    return DecodeGenericArith(mq, stats, p, w, h);
+}
+
+// --- Generic refinement region decoding (§6.3) ---
+
+constexpr std::size_t kRefinementContextSize = std::size_t{1} << 13;
+
+std::uint32_t RefinementContext(const Bitmap& img, const Bitmap& ref, int dx, int dy, int grtemplate,
+                                const std::int8_t* grat, int x, int y) {
     const int rx = x - dx, ry = y - dy;
     std::uint32_t c = 0;
-    c |= static_cast<std::uint32_t>(BmGet(img, x - 1, y))     << 0;
-    c |= static_cast<std::uint32_t>(BmGet(img, x + 1, y - 1)) << 1;
-    c |= static_cast<std::uint32_t>(BmGet(img, x,     y - 1)) << 2;
-    c |= static_cast<std::uint32_t>(BmGet(img, x + grat[0], y + grat[1])) << 3;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry + 1)) << 4;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx,     ry + 1)) << 5;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx - 1, ry + 1)) << 6;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry))     << 7;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx,     ry))     << 8;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx - 1, ry))     << 9;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry - 1)) << 10;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx,     ry - 1)) << 11;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx + grat[2], ry + grat[3])) << 12;
+    if (grtemplate == 0) {
+        c |= static_cast<std::uint32_t>(BmGet(img, x - 1, y)) << 0;
+        c |= static_cast<std::uint32_t>(BmGet(img, x + 1, y - 1)) << 1;
+        c |= static_cast<std::uint32_t>(BmGet(img, x, y - 1)) << 2;
+        c |= static_cast<std::uint32_t>(BmGet(img, x + grat[0], y + grat[1])) << 3;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry + 1)) << 4;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx, ry + 1)) << 5;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx - 1, ry + 1)) << 6;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry)) << 7;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx, ry)) << 8;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx - 1, ry)) << 9;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry - 1)) << 10;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx, ry - 1)) << 11;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx + grat[2], ry + grat[3])) << 12;
+    } else {
+        c |= static_cast<std::uint32_t>(BmGet(img, x - 1, y)) << 0;
+        c |= static_cast<std::uint32_t>(BmGet(img, x + 1, y - 1)) << 1;
+        c |= static_cast<std::uint32_t>(BmGet(img, x, y - 1)) << 2;
+        c |= static_cast<std::uint32_t>(BmGet(img, x - 1, y - 1)) << 3;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry + 1)) << 4;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx, ry + 1)) << 5;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry)) << 6;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx, ry)) << 7;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx - 1, ry)) << 8;
+        c |= static_cast<std::uint32_t>(BmGet(ref, rx, ry - 1)) << 9;
+    }
     return c;
 }
 
-std::uint32_t RefinementContext1(const Bitmap& img, const Bitmap& ref,
-                                 int dx, int dy, int x, int y) {
-    const int rx = x - dx, ry = y - dy;
-    std::uint32_t c = 0;
-    c |= static_cast<std::uint32_t>(BmGet(img, x - 1, y))     << 0;
-    c |= static_cast<std::uint32_t>(BmGet(img, x + 1, y - 1)) << 1;
-    c |= static_cast<std::uint32_t>(BmGet(img, x,     y - 1)) << 2;
-    c |= static_cast<std::uint32_t>(BmGet(img, x - 1, y - 1)) << 3;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry + 1)) << 4;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx,     ry + 1)) << 5;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx + 1, ry))     << 6;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx,     ry))     << 7;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx - 1, ry))     << 8;
-    c |= static_cast<std::uint32_t>(BmGet(ref, rx,     ry - 1)) << 9;
-    return c;
-}
-
-// TPGRON typical-prediction (§6.3.5.6): when the 3×3 reference
-// neighbourhood around the mapped pixel is uniform, that value is
-// implicit; otherwise the pixel is arithmetic-decoded.
+// TPGRON (§6.3.5.6): a pixel whose 3x3 reference neighbourhood is uniform
+// takes that value without coding.
 int RefinementImplicit(const Bitmap& ref, int dx, int dy, int x, int y) {
     const int i = x - dx, j = y - dy;
     const int m = BmGet(ref, i, j);
-    if (BmGet(ref, i - 1, j - 1) == m && BmGet(ref, i, j - 1) == m &&
-        BmGet(ref, i + 1, j - 1) == m && BmGet(ref, i - 1, j) == m &&
-        BmGet(ref, i + 1, j) == m && BmGet(ref, i - 1, j + 1) == m &&
-        BmGet(ref, i, j + 1) == m && BmGet(ref, i + 1, j + 1) == m)
-        return m;
-    return -1;
+    for (int v = -1; v <= 1; ++v) {
+        for (int u = -1; u <= 1; ++u) {
+            if (BmGet(ref, i + u, j + v) != m) return -1;
+        }
+    }
+    return m;
 }
 
-Bitmap DecodeRefinementBitmap(MQDecoder& mq, std::vector<MQState>& gr,
-                              int grtemplate, bool tpgron,
-                              const std::int8_t* grat,
-                              const Bitmap& ref, int dx, int dy,
-                              int w, int h) {
+Bitmap DecodeRefinement(MQDecoder& mq, std::vector<MQState>& gr, int grtemplate, bool tpgron,
+                        const std::int8_t* grat, const Bitmap& ref, int dx, int dy, int w, int h) {
     Bitmap img = MakeBitmap(w, h, 0);
-    const bool t0 = (grtemplate == 0);
-    // SLTP probe context (§6.3.5.6), distinct per template.
-    const std::uint32_t sltp = t0 ? 0x0100u : 0x0040u;
+    // SLTP context (§6.3.5.6) in this context bit layout.
+    const std::uint32_t sltp = (grtemplate == 0) ? 0x0100u : 0x0040u;
     int ltp = 0;
     for (int y = 0; y < h; ++y) {
         if (tpgron) ltp ^= mq.Decode(gr[sltp]);
         for (int x = 0; x < w; ++x) {
-            if (tpgron && ltp) {
+            if (ltp) {
                 const int iv = RefinementImplicit(ref, dx, dy, x, y);
-                if (iv >= 0) { BmSet(img, x, y, iv); continue; }
+                if (iv >= 0) {
+                    if (iv) BmSet(img, x, y, 1);
+                    continue;
+                }
             }
-            const std::uint32_t c = t0
-                ? RefinementContext0(img, ref, dx, dy, grat, x, y)
-                : RefinementContext1(img, ref, dx, dy, x, y);
-            BmSet(img, x, y, mq.Decode(gr[c]));
+            if (mq.Decode(gr[RefinementContext(img, ref, dx, dy, grtemplate, grat, x, y)])) BmSet(img, x, y, 1);
         }
     }
     return img;
 }
 
-// Refinement context bank size: GRTEMPLATE 0 needs 2^13 entries.
-constexpr std::size_t kRefinementContextSize = std::size_t{1} << 13;
+// --- Arithmetic integer decoding (Annex A) ---
 
-// --- Text region (T.88 §6.4), arithmetic ---
-
-struct TextRegionParams {
-    int width = 0, height = 0;
-    int def_pixel = 0;
-    int ref_corner = 1;    // 0=BL 1=TL 2=BR 3=TR
-    bool transposed = false;
-    int sb_strips = 1;
-    int sb_comb_op = 0;
-    int sbds_offset = 0;
-    std::uint32_t num_instances = 0;
-    bool sb_refine = false;        // SBREFINE — per-instance refinement
-    int sbr_template = 0;          // SBRTEMPLATE
-    std::int8_t sbrat[4] = {0};    // SBRAT (2 AT pairs, template 0)
-};
-
-// Arithmetic-integer context banks for a text region (§6.4). Kept in
-// one struct so the symbol-dictionary aggregate path (§6.5.8.2.2) can
-// share a persistent context set across every aggregate symbol.
-struct TextRegionCtx {
-    ArithIntCtx IADT, IAFS, IADS, IAIT, IARI, IARDW, IARDH, IARDX, IARDY;
-    ArithIaidCtx IAID;
-    explicit TextRegionCtx(int sym_code_len) : IAID(sym_code_len) {}
-};
-
-Bitmap DecodeTextRegionCore(MQDecoder& mq, TextRegionCtx& cx,
-                            std::vector<MQState>& gr,
-                            const TextRegionParams& p,
-                            const std::vector<Bitmap>& symbols);
-
-// --- Symbol dictionary (T.88 §6.5), arithmetic + refine/aggregate ---
-
-struct SymbolDictParams {
-    int sd_template = 0;
-    std::int8_t sdat[8] = {0};
-    std::uint32_t num_ex_syms = 0;
-    std::uint32_t num_new_syms = 0;
-    bool sd_refagg = false;        // SDREFAGG — refine/aggregate coding
-    int sdr_template = 0;          // SDRTEMPLATE
-    std::int8_t sdrat[4] = {0};    // SDRAT (2 AT pairs, template 0)
-};
-
-std::vector<Bitmap> DecodeSymbolDict(
-        std::span<const std::byte> data, const SymbolDictParams& p,
-        const std::vector<Bitmap>& input_symbols) {
-    MQDecoder mq;
-    mq.Init(data);
-    ArithIntCtx IADH, IADW, IAEX, IAAI;
-
-    // Generic-coded symbols share the GB bank; refine/aggregate symbols
-    // use the GR bank plus a persistent text-region context set (the
-    // aggregate case decodes each symbol as a text region on this MQ
-    // stream, §6.5.8.2.2).
-    const int ctx_width = ContextWidthFor(p.sd_template);
-    std::vector<MQState> gb, gr;
-    if (p.sd_refagg) gr.assign(kRefinementContextSize, MQState{});
-    else             gb.assign(std::size_t{1} << ctx_width, MQState{});
-
-    int sym_code_len = 0;
-    while ((1u << sym_code_len) <
-           (static_cast<std::uint32_t>(input_symbols.size()) + p.num_new_syms))
-        ++sym_code_len;
-    TextRegionCtx tcx(sym_code_len);
-
-    std::vector<Bitmap> all = input_symbols;
-    all.reserve(input_symbols.size() + p.num_new_syms);
-
-    std::uint32_t num_new = 0;
-    std::int32_t HCHEIGHT = 0;
-    while (num_new < p.num_new_syms) {
-        std::int32_t HCDH = 0;
-        IADH.Decode(mq, HCDH);
-        HCHEIGHT += HCDH;
-        if (HCHEIGHT <= 0 || HCHEIGHT > (1 << 20))
-            throw std::invalid_argument("jbig2: invalid symbol height class");
-        std::int32_t SYMWIDTH = 0;
-        for (;;) {
-            std::int32_t DW = 0;
-            if (!IADW.Decode(mq, DW)) break;  // OOB → end of height class
-            SYMWIDTH += DW;
-            if (num_new >= p.num_new_syms) break;
-            if (SYMWIDTH <= 0 || SYMWIDTH > (1 << 20))
-                throw std::invalid_argument("jbig2: invalid symbol width");
-            if (!p.sd_refagg) {
-                all.push_back(DecodeGenericBitmap(mq, gb, p.sd_template,
-                                                  p.sdat, SYMWIDTH, HCHEIGHT));
-            } else {
-                std::int32_t refagg_ninst = 0;
-                IAAI.Decode(mq, refagg_ninst);
-                if (refagg_ninst == 1) {
-                    // §6.5.8.2.2 — refine a single existing symbol.
-                    const std::int32_t id = tcx.IAID.Decode(mq);
-                    std::int32_t rdx = 0, rdy = 0;
-                    tcx.IARDX.Decode(mq, rdx);
-                    tcx.IARDY.Decode(mq, rdy);
-                    if (id < 0 || static_cast<std::size_t>(id) >= all.size())
-                        throw std::invalid_argument(
-                            "jbig2: refinement references unknown symbol");
-                    all.push_back(DecodeRefinementBitmap(
-                        mq, gr, p.sdr_template, false, p.sdrat,
-                        all[id], rdx, rdy, SYMWIDTH, HCHEIGHT));
-                } else {
-                    // §6.5.8.2 — aggregate: decode the symbol as a text
-                    // region placing REFAGGNINST existing-symbol instances.
-                    TextRegionParams tp;
-                    tp.width = SYMWIDTH;
-                    tp.height = HCHEIGHT;
-                    tp.ref_corner = 1;       // TOPLEFT
-                    tp.sb_strips = 1;
-                    tp.num_instances = static_cast<std::uint32_t>(refagg_ninst);
-                    tp.sb_refine = true;
-                    tp.sbr_template = p.sdr_template;
-                    tp.sbrat[0] = p.sdrat[0];
-                    tp.sbrat[1] = p.sdrat[1];
-                    tp.sbrat[2] = p.sdrat[2];
-                    tp.sbrat[3] = p.sdrat[3];
-                    all.push_back(DecodeTextRegionCore(mq, tcx, gr, tp, all));
-                }
-            }
-            ++num_new;
-        }
+class ArithInt {
+public:
+    // Returns false for the out-of-band value.
+    bool Decode(MQDecoder& mq, std::int32_t& out) {
+        std::uint32_t prev = 1;
+        auto bit = [&]() -> int {
+            const int d = mq.Decode(cx_[prev]);
+            prev = (prev < 256) ? ((prev << 1) | static_cast<std::uint32_t>(d))
+                                : ((((prev << 1) | static_cast<std::uint32_t>(d)) & 511u) | 256u);
+            return d;
+        };
+        const int sign = bit();
+        int n;
+        std::int64_t offset;
+        if (bit() == 0)      { n = 2;  offset = 0; }
+        else if (bit() == 0) { n = 4;  offset = 4; }
+        else if (bit() == 0) { n = 6;  offset = 20; }
+        else if (bit() == 0) { n = 8;  offset = 84; }
+        else if (bit() == 0) { n = 12; offset = 340; }
+        else                 { n = 32; offset = 4436; }
+        std::uint64_t value = 0;
+        for (int i = 0; i < n; ++i) value = (value << 1) | static_cast<std::uint64_t>(bit());
+        const std::int64_t v = static_cast<std::int64_t>(value) + offset;
+        if (sign == 0) { out = static_cast<std::int32_t>(v); return true; }
+        if (v > 0) { out = static_cast<std::int32_t>(-v); return true; }
+        return false;
     }
 
-    // Export flags (§6.5.10): alternating not-exported / exported runs.
-    std::vector<Bitmap> exported;
-    exported.reserve(p.num_ex_syms);
-    std::uint32_t i = 0, empty_runs = 0;
-    int ex_flag = 0;
-    const std::uint32_t limit = static_cast<std::uint32_t>(all.size());
-    while (i < limit) {
-        std::int32_t run = 0;
-        if (!IAEX.Decode(mq, run))
-            throw std::invalid_argument("jbig2: OOB decoding symbol export run");
-        if (run < 0)
-            throw std::invalid_argument("jbig2: negative symbol export run");
-        if (run == 0) {
-            if (++empty_runs > 1000)
-                throw std::invalid_argument("jbig2: too many empty export runs");
-        } else {
-            empty_runs = 0;
-        }
-        if (static_cast<std::uint32_t>(run) > limit - i)
-            run = static_cast<std::int32_t>(limit - i);
-        if (ex_flag)
-            for (std::int32_t k = 0; k < run; ++k) exported.push_back(all[i + k]);
-        i += static_cast<std::uint32_t>(run);
-        ex_flag ^= 1;
+private:
+    MQState cx_[512]{};
+};
+
+class ArithIaid {
+public:
+    explicit ArithIaid(int len) : len_(len), cx_(std::size_t{1} << (len + 1)) {}
+    std::uint32_t Decode(MQDecoder& mq) {
+        std::uint32_t prev = 1;
+        for (int i = 0; i < len_; ++i) prev = (prev << 1) | static_cast<std::uint32_t>(mq.Decode(cx_[prev]));
+        return prev - (std::uint32_t{1} << len_);
     }
-    return exported;
+
+private:
+    int len_;
+    std::vector<MQState> cx_;
+};
+
+int CeilLog2(std::uint32_t n) {
+    int b = 0;
+    while ((std::uint64_t{1} << b) < n) ++b;
+    return b;
 }
 
-// Place one symbol at the current strip position, handling the
-// reference-corner / transpose geometry (§6.4.5 steps 3c.vi–3c.x).
-void PlaceInstance(Bitmap& region, const Bitmap* IB, std::int32_t T,
-                   std::int32_t& CURS, const TextRegionParams& p) {
-    const int WI = IB ? IB->width : 0;
-    const int HI = IB ? IB->height : 0;
-    if (!p.transposed && p.ref_corner > 1 && IB)        CURS += WI - 1;
-    else if (p.transposed && !(p.ref_corner & 1) && IB) CURS += HI - 1;
+// --- Huffman decoding (Annex B) ---
 
-    const std::int32_t S = CURS;
-    int x = 0, y = 0;
+class BitReader {
+public:
+    explicit BitReader(std::span<const std::byte> d) : d_(d) {}
+    int Bit() {
+        if (pos_ >= d_.size() * 8) {
+            if (++overrun_ > 64) Fail("Huffman data exhausted");
+            return 0;
+        }
+        const int b = (std::to_integer<std::uint8_t>(d_[pos_ / 8]) >> (7 - pos_ % 8)) & 1;
+        ++pos_;
+        return b;
+    }
+    std::uint32_t Bits(int n) {
+        std::uint32_t v = 0;
+        for (int i = 0; i < n; ++i) v = (v << 1) | static_cast<std::uint32_t>(Bit());
+        return v;
+    }
+    void Align() { pos_ = (pos_ + 7) / 8 * 8; }
+    std::size_t BytePos() const { return (pos_ + 7) / 8; }
+    void SkipBytes(std::size_t n) { Align(); pos_ += n * 8; }
+    std::span<const std::byte> Rest() const {
+        const std::size_t b = std::min(BytePos(), d_.size());
+        return d_.subspan(b);
+    }
+
+private:
+    std::span<const std::byte> d_;
+    std::size_t pos_ = 0;
+    int overrun_ = 0;
+};
+
+struct HuffLine {
+    int preflen;
+    int rangelen;
+    std::int32_t rangelow;
+    int kind;  // 0 normal, 1 lower range, 2 upper range, 3 out-of-band
+};
+
+class HuffTable {
+public:
+    HuffTable() = default;
+    explicit HuffTable(std::vector<HuffLine> lines) : lines_(std::move(lines)) {
+        // Prefix code assignment (Annex B.3): codes of each length in line
+        // order, lengths in increasing order.
+        int maxlen = 0;
+        for (const auto& l : lines_) maxlen = std::max(maxlen, l.preflen);
+        std::vector<int> lencount(static_cast<std::size_t>(maxlen) + 1, 0);
+        for (const auto& l : lines_) ++lencount[static_cast<std::size_t>(l.preflen)];
+        lencount[0] = 0;
+        std::uint32_t firstcode = 0;
+        for (int len = 1; len <= maxlen; ++len) {
+            firstcode = (firstcode + static_cast<std::uint32_t>(lencount[static_cast<std::size_t>(len - 1)])) << 1;
+            std::uint32_t cur = firstcode;
+            for (std::size_t i = 0; i < lines_.size(); ++i) {
+                if (lines_[i].preflen == len) lookup_[Key(len, cur++)] = i;
+            }
+        }
+        maxlen_ = maxlen;
+    }
+
+    // Decode one value; returns false for the out-of-band value.
+    bool Decode(BitReader& r, std::int32_t& out) const {
+        if (lines_.empty()) Fail("Huffman table not available");
+        std::uint32_t code = 0;
+        for (int len = 1; len <= maxlen_; ++len) {
+            code = (code << 1) | static_cast<std::uint32_t>(r.Bit());
+            const auto it = lookup_.find(Key(len, code));
+            if (it != lookup_.end()) {
+                const HuffLine& l = lines_[it->second];
+                if (l.kind == 3) return false;
+                const std::uint32_t off = (l.rangelen > 0) ? r.Bits(l.rangelen) : 0;
+                if (l.kind == 1) out = static_cast<std::int32_t>(static_cast<std::int64_t>(l.rangelow) - off);
+                else out = static_cast<std::int32_t>(static_cast<std::int64_t>(l.rangelow) + off);
+                return true;
+            }
+        }
+        Fail("invalid Huffman code");
+    }
+
+private:
+    static std::uint64_t Key(int len, std::uint32_t code) {
+        return (static_cast<std::uint64_t>(len) << 32) | code;
+    }
+    std::vector<HuffLine> lines_;
+    std::unordered_map<std::uint64_t, std::size_t> lookup_;
+    int maxlen_ = 0;
+};
+
+// Standard tables B.1-B.15 (Annex B.5). Each line: PREFLEN, RANGELEN,
+// RANGELOW, kind. A PREFLEN of 0 marks a line the table does not use.
+const HuffTable& StandardTable(int n) {
+    static const std::vector<std::vector<HuffLine>> kLines = {
+        {},
+        {{1, 4, 0, 0}, {2, 8, 16, 0}, {3, 16, 272, 0}, {3, 32, 65808, 2}},
+        {{1, 0, 0, 0}, {2, 0, 1, 0}, {3, 0, 2, 0}, {4, 3, 3, 0}, {5, 6, 11, 0}, {6, 32, 75, 2}, {6, 0, 0, 3}},
+        {{8, 8, -256, 0}, {1, 0, 0, 0}, {2, 0, 1, 0}, {3, 0, 2, 0}, {4, 3, 3, 0}, {5, 6, 11, 0},
+         {8, 32, -257, 1}, {7, 32, 75, 2}, {6, 0, 0, 3}},
+        {{1, 0, 1, 0}, {2, 0, 2, 0}, {3, 0, 3, 0}, {4, 3, 4, 0}, {5, 6, 12, 0}, {5, 32, 76, 2}},
+        {{7, 8, -255, 0}, {1, 0, 1, 0}, {2, 0, 2, 0}, {3, 0, 3, 0}, {4, 3, 4, 0}, {5, 6, 12, 0},
+         {7, 32, -256, 1}, {6, 32, 76, 2}},
+        {{5, 10, -2048, 0}, {4, 9, -1024, 0}, {4, 8, -512, 0}, {4, 7, -256, 0}, {5, 6, -128, 0}, {5, 5, -64, 0},
+         {4, 5, -32, 0}, {2, 7, 0, 0}, {3, 7, 128, 0}, {3, 8, 256, 0}, {4, 9, 512, 0}, {4, 10, 1024, 0},
+         {6, 32, -2049, 1}, {6, 32, 2048, 2}},
+        {{4, 9, -1024, 0}, {3, 8, -512, 0}, {4, 7, -256, 0}, {5, 6, -128, 0}, {5, 5, -64, 0}, {4, 5, -32, 0},
+         {4, 5, 0, 0}, {5, 5, 32, 0}, {5, 6, 64, 0}, {4, 7, 128, 0}, {3, 8, 256, 0}, {3, 9, 512, 0},
+         {3, 10, 1024, 0}, {5, 32, -1025, 1}, {5, 32, 2048, 2}},
+        {{8, 3, -15, 0}, {9, 1, -7, 0}, {8, 1, -5, 0}, {9, 0, -3, 0}, {7, 0, -2, 0}, {4, 0, -1, 0}, {2, 1, 0, 0},
+         {5, 0, 2, 0}, {6, 0, 3, 0}, {3, 4, 4, 0}, {6, 1, 20, 0}, {4, 4, 22, 0}, {4, 5, 38, 0}, {5, 6, 70, 0},
+         {5, 7, 134, 0}, {6, 7, 262, 0}, {7, 8, 390, 0}, {6, 10, 646, 0}, {9, 32, -16, 1}, {9, 32, 1670, 2},
+         {2, 0, 0, 3}},
+        {{8, 4, -31, 0}, {9, 2, -15, 0}, {8, 2, -11, 0}, {9, 1, -7, 0}, {7, 1, -5, 0}, {4, 1, -3, 0},
+         {3, 1, -1, 0}, {3, 1, 1, 0}, {5, 1, 3, 0}, {6, 1, 5, 0}, {3, 5, 7, 0}, {6, 2, 39, 0}, {4, 5, 43, 0},
+         {4, 6, 75, 0}, {5, 7, 139, 0}, {5, 8, 267, 0}, {6, 8, 523, 0}, {7, 9, 779, 0}, {6, 11, 1291, 0},
+         {9, 32, -32, 1}, {9, 32, 3339, 2}, {2, 0, 0, 3}},
+        {{7, 4, -21, 0}, {8, 0, -5, 0}, {7, 0, -4, 0}, {5, 0, -3, 0}, {2, 2, -2, 0}, {5, 0, 2, 0}, {6, 0, 3, 0},
+         {7, 0, 4, 0}, {8, 0, 5, 0}, {2, 6, 6, 0}, {5, 5, 70, 0}, {6, 5, 102, 0}, {6, 6, 134, 0}, {6, 7, 198, 0},
+         {6, 8, 326, 0}, {6, 9, 582, 0}, {6, 10, 1094, 0}, {7, 11, 2118, 0}, {8, 32, -22, 1}, {8, 32, 4166, 2},
+         {2, 0, 0, 3}},
+        {{1, 0, 1, 0}, {2, 1, 2, 0}, {4, 0, 4, 0}, {4, 1, 5, 0}, {5, 1, 7, 0}, {5, 2, 9, 0}, {6, 2, 13, 0},
+         {7, 2, 17, 0}, {7, 3, 21, 0}, {7, 4, 29, 0}, {7, 5, 45, 0}, {7, 6, 77, 0}, {7, 32, 141, 2}},
+        {{1, 0, 1, 0}, {2, 0, 2, 0}, {3, 1, 3, 0}, {5, 0, 5, 0}, {5, 1, 6, 0}, {6, 1, 8, 0}, {7, 0, 10, 0},
+         {7, 1, 11, 0}, {7, 2, 13, 0}, {7, 3, 17, 0}, {7, 4, 25, 0}, {8, 5, 41, 0}, {8, 32, 73, 2}},
+        {{1, 0, 1, 0}, {3, 0, 2, 0}, {4, 0, 3, 0}, {5, 0, 4, 0}, {4, 1, 5, 0}, {3, 3, 7, 0}, {6, 1, 15, 0},
+         {6, 2, 17, 0}, {6, 3, 21, 0}, {6, 4, 29, 0}, {6, 5, 45, 0}, {7, 6, 77, 0}, {7, 32, 141, 2}},
+        {{3, 0, -2, 0}, {3, 0, -1, 0}, {1, 0, 0, 0}, {3, 0, 1, 0}, {3, 0, 2, 0}},
+        {{7, 4, -24, 0}, {6, 2, -8, 0}, {5, 1, -4, 0}, {4, 0, -2, 0}, {3, 0, -1, 0}, {1, 0, 0, 0}, {3, 0, 1, 0},
+         {4, 0, 2, 0}, {5, 1, 3, 0}, {6, 2, 5, 0}, {7, 4, 9, 0}, {7, 32, -25, 1}, {7, 32, 25, 2}},
+    };
+    static const std::vector<HuffTable> kTables = [] {
+        std::vector<HuffTable> t(16);
+        for (int i = 1; i <= 15; ++i) t[static_cast<std::size_t>(i)] = HuffTable(kLines[static_cast<std::size_t>(i)]);
+        return t;
+    }();
+    return kTables[static_cast<std::size_t>(n)];
+}
+
+// Code table segment (§7.4.13, Annex B.2).
+HuffTable ParseCodeTable(std::span<const std::byte> body) {
+    const std::uint8_t flags = U8(body, 0);
+    const bool htoob = flags & 1;
+    const int htps = ((flags >> 1) & 7) + 1;
+    const int htrs = ((flags >> 4) & 7) + 1;
+    const std::int32_t htlow = static_cast<std::int32_t>(U32(body, 1));
+    const std::int32_t hthigh = static_cast<std::int32_t>(U32(body, 5));
+    BitReader r(body.subspan(9));
+    std::vector<HuffLine> lines;
+    std::int64_t cur = htlow;
+    while (cur < hthigh) {
+        HuffLine l{};
+        l.preflen = static_cast<int>(r.Bits(htps));
+        l.rangelen = static_cast<int>(r.Bits(htrs));
+        l.rangelow = static_cast<std::int32_t>(cur);
+        l.kind = 0;
+        lines.push_back(l);
+        cur += std::int64_t{1} << std::min(l.rangelen, 32);
+        if (lines.size() > 100000) Fail("code table too long");
+    }
+    lines.push_back(HuffLine{static_cast<int>(r.Bits(htps)), 32, htlow - 1, 1});
+    lines.push_back(HuffLine{static_cast<int>(r.Bits(htps)), 32, hthigh, 2});
+    if (htoob) lines.push_back(HuffLine{static_cast<int>(r.Bits(htps)), 0, 0, 3});
+    return HuffTable(std::move(lines));
+}
+
+// Pick a standard table or the next custom table referred to (§7.4.2.1.6
+// etc.: custom tables are used in the order the selectors need them).
+struct TablePicker {
+    const std::vector<const HuffTable*>& custom;
+    std::size_t next = 0;
+    const HuffTable& Pick(int selector, std::initializer_list<int> standard) {
+        const int idx = selector;
+        if (idx < static_cast<int>(standard.size()) && *(standard.begin() + idx) != 0) {
+            return StandardTable(*(standard.begin() + idx));
+        }
+        if (next >= custom.size()) Fail("missing custom Huffman table");
+        return *custom[next++];
+    }
+};
+
+// --- Text region (§6.4) ---
+
+struct TextParams {
+    int width = 0, height = 0;
+    bool huff = false;
+    bool refine = false;
+    int log_strips = 0;
+    int ref_corner = 1;  // 0 BL, 1 TL, 2 BR, 3 TR
+    bool transposed = false;
+    int comb_op = 0;
+    int def_pixel = 0;
+    int ds_offset = 0;
+    int r_template = 0;
+    std::int8_t rat[4] = {0};
+    std::uint32_t num_instances = 0;
+    // Huffman tables (SBHUFF = 1).
+    const HuffTable* fs = nullptr;
+    const HuffTable* ds = nullptr;
+    const HuffTable* dt = nullptr;
+    const HuffTable* rdw = nullptr;
+    const HuffTable* rdh = nullptr;
+    const HuffTable* rdx = nullptr;
+    const HuffTable* rdy = nullptr;
+    const HuffTable* rsize = nullptr;
+    const HuffTable* symcodes = nullptr;
+};
+
+// The integer decoders of a text region; the symbol-dictionary aggregate
+// path keeps one set across all aggregated symbols (§6.5.8.2.2).
+struct TextCtx {
+    ArithInt IADT, IAFS, IADS, IAIT, IARI, IARDW, IARDH, IARDX, IARDY;
+    ArithIaid IAID;
+    explicit TextCtx(int symcodelen) : IAID(symcodelen) {}
+};
+
+// One coded input: arithmetic decoder or Huffman bit reader.
+struct Coder {
+    MQDecoder* mq = nullptr;
+    BitReader* br = nullptr;
+};
+
+void PlaceInstance(Bitmap& region, const Bitmap* ib, std::int32_t t, std::int32_t& curs, const TextParams& p) {
+    const int wi = ib ? ib->width : 0;
+    const int hi = ib ? ib->height : 0;
+    // §6.4.5 steps 3c.vi-3c.x: advance to the instance's reference corner,
+    // place, then advance past the instance.
+    if (!p.transposed && (p.ref_corner == 2 || p.ref_corner == 3)) curs += wi - 1;
+    else if (p.transposed && (p.ref_corner == 0 || p.ref_corner == 2)) curs += hi - 1;
+    const std::int32_t s = curs;
+    int x, y;
     if (!p.transposed) {
         switch (p.ref_corner) {
-            case 1: x = S;                       y = T;                       break;
-            case 3: x = IB ? S - WI + 1 : S + 1; y = T;                       break;
-            case 0: x = S;                       y = IB ? T - HI + 1 : T + 1; break;
-            default:x = IB ? S - WI + 1 : S + 1; y = IB ? T - HI + 1 : T + 1; break;
+            case 1: x = s; y = t; break;
+            case 3: x = s - wi + 1; y = t; break;
+            case 0: x = s; y = t - hi + 1; break;
+            default: x = s - wi + 1; y = t - hi + 1; break;
         }
     } else {
         switch (p.ref_corner) {
-            case 1: x = T;                       y = S;                       break;
-            case 3: x = IB ? T - WI + 1 : T + 1; y = S;                       break;
-            case 0: x = T;                       y = IB ? S - HI + 1 : S + 1; break;
-            default:x = IB ? T - WI + 1 : T + 1; y = IB ? S - HI + 1 : S + 1; break;
+            case 1: x = t; y = s; break;
+            case 3: x = t - wi + 1; y = s; break;
+            case 0: x = t; y = s - hi + 1; break;
+            default: x = t - wi + 1; y = s - hi + 1; break;
         }
     }
-    if (IB) CombineBitmap(region, *IB, x, y, p.sb_comb_op);
-
-    if (IB && !p.transposed && p.ref_corner < 2)      CURS += WI - 1;
-    else if (IB && p.transposed && (p.ref_corner & 1)) CURS += HI - 1;
+    if (ib) Combine(region, *ib, x, y, p.comb_op);
+    if (!p.transposed && (p.ref_corner == 0 || p.ref_corner == 1)) curs += wi - 1;
+    else if (p.transposed && (p.ref_corner == 1 || p.ref_corner == 3)) curs += hi - 1;
 }
 
-// Core text-region decode on a caller-supplied MQ decoder + context
-// set (§6.4.5). The symbol-dictionary aggregate path drives this on its
-// own MQ stream with a persistent context set; the standalone wrapper
-// below creates fresh state per region.
-Bitmap DecodeTextRegionCore(MQDecoder& mq, TextRegionCtx& cx,
-                            std::vector<MQState>& gr,
-                            const TextRegionParams& p,
-                            const std::vector<Bitmap>& symbols) {
-    const std::uint32_t num_syms = static_cast<std::uint32_t>(symbols.size());
+Bitmap DecodeText(Coder cd, TextCtx* cx, std::vector<MQState>& gr, const TextParams& p,
+                  const std::vector<const Bitmap*>& symbols) {
     Bitmap region = MakeBitmap(p.width, p.height, p.def_pixel);
+    const int strips = 1 << p.log_strips;
+    auto int_or_fail = [](bool ok, const char* what) {
+        if (!ok) Fail(std::string("unexpected out-of-band value for ") + what);
+    };
 
-    std::int32_t dt = 0;
-    cx.IADT.Decode(mq, dt);
-    std::int32_t STRIPT = -dt * p.sb_strips;
-    std::int32_t FIRSTS = 0;
+    std::int32_t v = 0;
+    if (p.huff) int_or_fail(p.dt->Decode(*cd.br, v), "STRIPT");
+    else int_or_fail(cx->IADT.Decode(*cd.mq, v), "STRIPT");
+    std::int64_t stript = -static_cast<std::int64_t>(v) * strips;
+    std::int64_t firsts = 0;
     std::uint32_t ninst = 0;
     while (ninst < p.num_instances) {
-        cx.IADT.Decode(mq, dt);
-        STRIPT += dt * p.sb_strips;
+        if (p.huff) int_or_fail(p.dt->Decode(*cd.br, v), "DT");
+        else int_or_fail(cx->IADT.Decode(*cd.mq, v), "DT");
+        stript += static_cast<std::int64_t>(v) * strips;
         bool first = true;
-        std::int32_t CURS = 0;
+        std::int32_t curs = 0;
         for (;;) {
             if (first) {
-                std::int32_t dfs = 0;
-                cx.IAFS.Decode(mq, dfs);
-                FIRSTS += dfs;
-                CURS = FIRSTS;
+                if (p.huff) int_or_fail(p.fs->Decode(*cd.br, v), "FS");
+                else int_or_fail(cx->IAFS.Decode(*cd.mq, v), "FS");
+                firsts += v;
+                curs = static_cast<std::int32_t>(firsts);
                 first = false;
             } else {
-                if (ninst > p.num_instances) break;
-                std::int32_t ids = 0;
-                if (!cx.IADS.Decode(mq, ids)) break;  // OOB → end of strip
-                CURS += ids + p.sbds_offset;
+                const bool ok = p.huff ? p.ds->Decode(*cd.br, v) : cx->IADS.Decode(*cd.mq, v);
+                if (!ok) break;  // OOB: end of strip
+                curs += v + p.ds_offset;
             }
-            std::int32_t CURT = 0;
-            if (p.sb_strips != 1) cx.IAIT.Decode(mq, CURT);
-            const std::int32_t T = STRIPT + CURT;
-            const std::int32_t ID = cx.IAID.Decode(mq);
-            const Bitmap* IB = (ID >= 0 && static_cast<std::uint32_t>(ID) < num_syms)
-                ? &symbols[ID] : nullptr;
+            if (ninst >= p.num_instances) break;
+            std::int32_t curt = 0;
+            if (strips != 1) {
+                if (p.huff) curt = static_cast<std::int32_t>(cd.br->Bits(p.log_strips));
+                else int_or_fail(cx->IAIT.Decode(*cd.mq, curt), "IT");
+            }
+            const std::int32_t t = static_cast<std::int32_t>(stript) + curt;
+            std::uint32_t id;
+            if (p.huff) {
+                std::int32_t hid = 0;
+                int_or_fail(p.symcodes->Decode(*cd.br, hid), "symbol ID");
+                id = static_cast<std::uint32_t>(hid);
+            } else {
+                id = cx->IAID.Decode(*cd.mq);
+            }
+            const Bitmap* ib = (id < symbols.size()) ? symbols[id] : nullptr;
 
-            // §6.4.11 — optional per-instance refinement. The IARI bit is
-            // decoded whenever SBREFINE is set (consuming it keeps the MQ
-            // stream in sync even when no instance is actually refined).
             Bitmap refined;
-            if (p.sb_refine) {
-                std::int32_t RI = 0;
-                cx.IARI.Decode(mq, RI);
-                if (RI && IB) {
-                    std::int32_t RDW = 0, RDH = 0, RDX = 0, RDY = 0;
-                    cx.IARDW.Decode(mq, RDW);
-                    cx.IARDH.Decode(mq, RDH);
-                    cx.IARDX.Decode(mq, RDX);
-                    cx.IARDY.Decode(mq, RDY);
-                    const int rw = IB->width + RDW;
-                    const int rh = IB->height + RDH;
-                    if (rw > 0 && rh > 0) {
-                        const int rdx = (RDW >> 1) + RDX;
-                        const int rdy = (RDH >> 1) + RDY;
-                        refined = DecodeRefinementBitmap(
-                            mq, gr, p.sbr_template, false, p.sbrat,
-                            *IB, rdx, rdy, rw, rh);
-                        IB = &refined;
+            if (p.refine) {
+                std::int32_t ri = 0;
+                if (p.huff) ri = cd.br->Bit();
+                else int_or_fail(cx->IARI.Decode(*cd.mq, ri), "RI");
+                if (ri && ib) {
+                    std::int32_t rdw = 0, rdh = 0, rdx = 0, rdy = 0;
+                    if (p.huff) {
+                        int_or_fail(p.rdw->Decode(*cd.br, rdw), "RDW");
+                        int_or_fail(p.rdh->Decode(*cd.br, rdh), "RDH");
+                        int_or_fail(p.rdx->Decode(*cd.br, rdx), "RDX");
+                        int_or_fail(p.rdy->Decode(*cd.br, rdy), "RDY");
+                    } else {
+                        int_or_fail(cx->IARDW.Decode(*cd.mq, rdw), "RDW");
+                        int_or_fail(cx->IARDH.Decode(*cd.mq, rdh), "RDH");
+                        int_or_fail(cx->IARDX.Decode(*cd.mq, rdx), "RDX");
+                        int_or_fail(cx->IARDY.Decode(*cd.mq, rdy), "RDY");
                     }
+                    const int rw = ib->width + rdw, rh = ib->height + rdh;
+                    const int gdx = (rdw >> 1) + rdx, gdy = (rdh >> 1) + rdy;
+                    if (rw < 0 || rh < 0) Fail("negative refined symbol size");
+                    if (p.huff) {
+                        // §6.4.11.4: the refinement is arithmetic-coded in
+                        // the next BMSIZE bytes.
+                        std::int32_t bmsize = 0;
+                        int_or_fail(p.rsize->Decode(*cd.br, bmsize), "BMSIZE");
+                        cd.br->Align();
+                        std::span<const std::byte> rest = cd.br->Rest();
+                        MQDecoder rmq(rest.subspan(0, std::min<std::size_t>(rest.size(), static_cast<std::size_t>(bmsize))));
+                        refined = DecodeRefinement(rmq, gr, p.r_template, false, p.rat, *ib, gdx, gdy, rw, rh);
+                        cd.br->SkipBytes(static_cast<std::size_t>(bmsize));
+                    } else {
+                        refined = DecodeRefinement(*cd.mq, gr, p.r_template, false, p.rat, *ib, gdx, gdy, rw, rh);
+                    }
+                    ib = &refined;
                 }
             }
-
-            PlaceInstance(region, IB, T, CURS, p);
+            PlaceInstance(region, ib, t, curs, p);
             ++ninst;
         }
     }
     return region;
 }
 
-Bitmap DecodeTextRegion(std::span<const std::byte> data,
-                        const TextRegionParams& p,
-                        const std::vector<Bitmap>& symbols) {
-    MQDecoder mq;
-    mq.Init(data);
-    int sym_code_len = 0;
-    while ((1u << sym_code_len) < symbols.size()) ++sym_code_len;  // Table 31
-    TextRegionCtx cx(sym_code_len);
-    std::vector<MQState> gr;
-    if (p.sb_refine) gr.assign(kRefinementContextSize, MQState{});
-    return DecodeTextRegionCore(mq, cx, gr, p, symbols);
-}
-
-// --- v2 segment dispatch ---
-
-using SymbolRegistry = std::map<std::uint32_t, std::vector<Bitmap>>;
-
-std::vector<Bitmap> GatherInputSymbols(
-        const std::vector<std::uint32_t>& referred_to,
-        const SymbolRegistry& dicts) {
-    std::vector<Bitmap> syms;
-    for (std::uint32_t r : referred_to) {
-        auto it = dicts.find(r);
-        if (it != dicts.end())
-            syms.insert(syms.end(), it->second.begin(), it->second.end());
+// Symbol ID Huffman table (§7.4.3.1.7): run-code lengths, then the symbol
+// code lengths expressed in run codes.
+HuffTable ReadSymbolIdTable(BitReader& br, std::uint32_t numsyms) {
+    std::vector<HuffLine> runlines(35);
+    for (int i = 0; i < 35; ++i) runlines[static_cast<std::size_t>(i)] = HuffLine{static_cast<int>(br.Bits(4)), 0, i, 0};
+    const HuffTable runcodes(runlines);
+    std::vector<HuffLine> lines;
+    lines.reserve(numsyms);
+    int prev = 0;
+    while (lines.size() < numsyms) {
+        std::int32_t code = 0;
+        if (!runcodes.Decode(br, code)) Fail("bad symbol ID run code");
+        int len = 0, repeat = 1;
+        if (code < 32) {
+            len = code;
+        } else if (code == 32) {
+            len = prev;
+            repeat = 3 + static_cast<int>(br.Bits(2));
+        } else if (code == 33) {
+            repeat = 3 + static_cast<int>(br.Bits(3));
+        } else {
+            repeat = 11 + static_cast<int>(br.Bits(7));
+        }
+        for (int k = 0; k < repeat && lines.size() < numsyms; ++k) {
+            lines.push_back(HuffLine{len, 0, static_cast<std::int32_t>(lines.size()), 0});
+        }
+        prev = len;
     }
-    return syms;
+    br.Align();
+    return HuffTable(std::move(lines));
 }
 
-std::vector<Bitmap> DispatchSymbolDict(std::span<const std::byte> body,
-                                       const SegmentHeader& sh,
-                                       const SymbolRegistry& dicts) {
-    if (body.size() < 2)
-        throw std::invalid_argument("jbig2: short symbol dictionary segment");
-    const std::uint16_t flags =
-        (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(body[0])) << 8)
-        | std::to_integer<std::uint8_t>(body[1]);
-    if (flags & 1u)
-        throw std::invalid_argument(
-            "jbig2: Huffman-coded symbol dictionary deferred to v3");
-    SymbolDictParams p;
-    p.sd_refagg   = (flags >> 1) & 1u;
-    p.sd_template = (flags >> 10) & 3u;
-    p.sdr_template = (flags >> 12) & 1u;
+// --- Decoder state ---
+
+struct SymbolDict {
+    std::vector<std::shared_ptr<const Bitmap>> symbols;
+};
+
+struct State {
+    std::map<std::uint32_t, SymbolDict> dicts;
+    std::map<std::uint32_t, std::vector<std::shared_ptr<const Bitmap>>> patterns;
+    std::map<std::uint32_t, HuffTable> tables;
+    std::map<std::uint32_t, Bitmap> intermediate;
+    bool have_page = false;
+    bool page_done = false;
+    std::uint32_t page_number = 0;
+    std::uint32_t page_width = 0;
+    std::uint32_t page_height = 0;          // 0xFFFFFFFF while unknown (striped)
+    int page_default = 0;
+    std::uint32_t striped_end = 0;          // rows known so far (end-of-stripe)
+    Bitmap page;
+};
+
+std::vector<const Bitmap*> CollectSymbols(const State& st, const std::vector<std::uint32_t>& refs) {
+    std::vector<const Bitmap*> out;
+    for (std::uint32_t r : refs) {
+        auto it = st.dicts.find(r);
+        if (it == st.dicts.end()) continue;
+        for (const auto& s : it->second.symbols) out.push_back(s.get());
+    }
+    return out;
+}
+
+std::vector<const HuffTable*> CollectTables(const State& st, const std::vector<std::uint32_t>& refs) {
+    std::vector<const HuffTable*> out;
+    for (std::uint32_t r : refs) {
+        auto it = st.tables.find(r);
+        if (it != st.tables.end()) out.push_back(&it->second);
+    }
+    return out;
+}
+
+// Grow a striped page with an unknown height so rows [0, rows) exist.
+void EnsurePageRows(State& st, std::uint32_t rows) {
+    if (st.page_height != 0xFFFFFFFFu) return;
+    if (rows <= static_cast<std::uint32_t>(st.page.height)) return;
+    if (rows > (1u << 24)) Fail("striped page too tall");
+    const std::size_t old = st.page.bits.size();
+    st.page.height = static_cast<int>(rows);
+    st.page.bits.resize(static_cast<std::size_t>(st.page.stride()) * rows,
+                        st.page_default ? std::byte{0xFF} : std::byte{0x00});
+    (void)old;
+}
+
+// --- Segment parsing ---
+
+struct SegmentHeader {
+    std::uint32_t number = 0;
+    std::uint8_t type = 0;
+    std::vector<std::uint32_t> refs;
+    std::uint32_t page = 0;
+    std::uint32_t length = 0;
+    std::size_t header_bytes = 0;
+};
+
+SegmentHeader ParseSegmentHeader(const std::byte* p, const std::byte* end) {
+    const std::byte* const start = p;
+    if (end - p < 11) Fail("truncated segment header");
+    SegmentHeader h;
+    h.number = ReadU32BE(p);
+    p += 4;
+    const std::uint8_t flags = std::to_integer<std::uint8_t>(*p++);
+    h.type = flags & 0x3F;
+    const bool page4 = (flags & 0x40) != 0;
+    // Referred-to segment count and retention flags (§7.2.4).
+    const std::uint8_t rb = std::to_integer<std::uint8_t>(*p);
+    std::uint32_t count = (rb >> 5) & 7u;
+    if (count == 7) {
+        if (end - p < 4) Fail("truncated segment header");
+        count = ReadU32BE(p) & 0x1FFFFFFFu;
+        p += 4;
+        const std::size_t retain = (count + 8) / 8;
+        if (static_cast<std::size_t>(end - p) < retain) Fail("truncated segment header");
+        p += retain;
+    } else {
+        ++p;
+    }
+    if (count > (1u << 20)) Fail("implausible referred-to count");
+    const int rsize = (h.number <= 256) ? 1 : (h.number <= 65536) ? 2 : 4;
+    if (static_cast<std::size_t>(end - p) < static_cast<std::size_t>(rsize) * count + (page4 ? 4 : 1) + 4) {
+        Fail("truncated segment header");
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::uint32_t r = std::to_integer<std::uint8_t>(p[0]);
+        if (rsize == 2) r = ReadU16BE(p);
+        else if (rsize == 4) r = ReadU32BE(p);
+        h.refs.push_back(r);
+        p += rsize;
+    }
+    if (page4) {
+        h.page = ReadU32BE(p);
+        p += 4;
+    } else {
+        h.page = std::to_integer<std::uint8_t>(*p++);
+    }
+    h.length = ReadU32BE(p);
+    p += 4;
+    h.header_bytes = static_cast<std::size_t>(p - start);
+    return h;
+}
+
+struct RegionInfo {
+    std::uint32_t width, height;
+    std::int32_t x, y;
+    int combop;
+};
+
+RegionInfo ParseRegionInfo(std::span<const std::byte> body) {
+    RegionInfo r{};
+    r.width = U32(body, 0);
+    r.height = U32(body, 4);
+    r.x = static_cast<std::int32_t>(U32(body, 8));
+    r.y = static_cast<std::int32_t>(U32(body, 12));
+    r.combop = U8(body, 16) & 7;
+    if (r.width > (1u << 24) || (r.height > (1u << 24) && r.height != 0xFFFFFFFFu)) Fail("region too large");
+    return r;
+}
+
+// Length of an immediate generic region whose data length is unknown
+// (§7.2.7): the data ends with 0xFF 0xAC (arithmetic) or 0x00 0x00 (MMR)
+// followed by the 4-byte row count.
+std::size_t UnknownGenericLength(const std::byte* p, const std::byte* end) {
+    const std::size_t avail = static_cast<std::size_t>(end - p);
+    if (avail < 18) Fail("truncated generic region");
+    const std::uint8_t flags = std::to_integer<std::uint8_t>(p[17]);
+    const bool mmr = flags & 1;
+    const int tmpl = (flags >> 1) & 3;
+    std::size_t i = 18 + (mmr ? 0 : (tmpl == 0 ? 8 : 2));
+    const std::uint8_t m0 = mmr ? 0x00 : 0xFF;
+    const std::uint8_t m1 = mmr ? 0x00 : 0xAC;
+    for (; i + 6 <= avail; ++i) {
+        if (std::to_integer<std::uint8_t>(p[i]) == m0 && std::to_integer<std::uint8_t>(p[i + 1]) == m1) {
+            return i + 6;
+        }
+    }
+    Fail("unknown-length generic region has no end marker");
+}
+
+void PlaceRegion(State& st, const Bitmap& bm, const RegionInfo& ri) {
+    EnsurePageRows(st, static_cast<std::uint32_t>(std::max<std::int64_t>(0, static_cast<std::int64_t>(ri.y) + bm.height)));
+    Combine(st.page, bm, ri.x, ri.y, ri.combop);
+}
+
+// §7.4.6: generic region segment.
+Bitmap GenericRegionSegment(std::span<const std::byte> body, RegionInfo& ri, bool unknown_length) {
+    const std::uint8_t flags = U8(body, 17);
+    GenericParams gp;
+    gp.mmr = flags & 1;
+    gp.gbtemplate = (flags >> 1) & 3;
+    gp.tpgdon = (flags >> 3) & 1;
+    std::size_t off = 18;
+    if (!gp.mmr) {
+        const int n = gp.gbtemplate == 0 ? 8 : 2;
+        for (int i = 0; i < n; ++i) gp.gbat[i] = static_cast<std::int8_t>(U8(body, off + static_cast<std::size_t>(i)));
+        off += static_cast<std::size_t>(n);
+    }
+    std::span<const std::byte> data = body.subspan(std::min(off, body.size()));
+    if (unknown_length) {
+        // The trailing row count gives the real height (§7.4.6.4).
+        ri.height = U32(body, body.size() - 4);
+        data = data.subspan(0, data.size() >= 6 ? data.size() - 6 : 0);
+    }
+    if (ri.height > (1u << 24)) Fail("region too large");
+    return DecodeGenericRegion(data, gp, static_cast<int>(ri.width), static_cast<int>(ri.height));
+}
+
+// §7.4.7: generic refinement region segment.
+Bitmap RefinementRegionSegment(State& st, const SegmentHeader& sh, std::span<const std::byte> body,
+                               const RegionInfo& ri) {
+    const std::uint8_t flags = U8(body, 17);
+    const int grtemplate = flags & 1;
+    const bool tpgron = (flags >> 1) & 1;
+    std::int8_t grat[4] = {0};
+    std::size_t off = 18;
+    if (grtemplate == 0) {
+        for (int i = 0; i < 4; ++i) grat[i] = static_cast<std::int8_t>(U8(body, off + static_cast<std::size_t>(i)));
+        off += 4;
+    }
+    // The reference is the intermediate region it refers to, or else the
+    // page area under the region (§7.4.7.4).
+    Bitmap ref;
+    const Bitmap* refp = nullptr;
+    for (std::uint32_t r : sh.refs) {
+        auto it = st.intermediate.find(r);
+        if (it != st.intermediate.end()) {
+            refp = &it->second;
+            break;
+        }
+    }
+    if (!refp) {
+        ref = MakeBitmap(static_cast<int>(ri.width), static_cast<int>(ri.height), 0);
+        for (int y = 0; y < ref.height; ++y) {
+            for (int x = 0; x < ref.width; ++x) {
+                if (BmGet(st.page, ri.x + x, ri.y + y)) BmSet(ref, x, y, 1);
+            }
+        }
+        refp = &ref;
+    }
+    MQDecoder mq(body.subspan(std::min(off, body.size())));
+    std::vector<MQState> gr(kRefinementContextSize);
+    return DecodeRefinement(mq, gr, grtemplate, tpgron, grat, *refp, 0, 0, static_cast<int>(ri.width),
+                            static_cast<int>(ri.height));
+}
+
+// §7.4.3: symbol dictionary segment; §6.5 decoding.
+SymbolDict SymbolDictSegment(State& st, const SegmentHeader& sh, std::span<const std::byte> body) {
+    const std::uint16_t flags = U16(body, 0);
+    const bool huff = flags & 1;
+    const bool refagg = (flags >> 1) & 1;
+    const int sel_dh = (flags >> 2) & 3;
+    const int sel_dw = (flags >> 4) & 3;
+    const int sel_bmsize = (flags >> 6) & 1;
+    const int sel_agginst = (flags >> 7) & 1;
+    const int sdtemplate = (flags >> 10) & 3;
+    const int sdrtemplate = (flags >> 12) & 1;
     std::size_t off = 2;
-    // SDAT — generic-template AT pixels (absent when SDREFAGG is set
-    // and only refinement coding is used; T.88 §7.4.3.1.2 still emits
-    // them unless SDHUFF, so read per SDTEMPLATE).
-    const int sdat_bytes = (p.sd_template == 0) ? 8 : 2;
-    for (int i = 0; i < sdat_bytes; ++i) {
-        if (off >= body.size())
-            throw std::invalid_argument("jbig2: truncated SDAT pixels");
-        p.sdat[i] = static_cast<std::int8_t>(
-            std::to_integer<std::uint8_t>(body[off]));
-        ++off;
+    GenericParams gp;
+    gp.gbtemplate = sdtemplate;
+    if (!huff) {
+        const int n = sdtemplate == 0 ? 8 : 2;
+        for (int i = 0; i < n; ++i) gp.gbat[i] = static_cast<std::int8_t>(U8(body, off + static_cast<std::size_t>(i)));
+        off += static_cast<std::size_t>(n);
     }
-    // SDRAT — refinement AT pixels, present only for refine/aggregate
-    // coding with the refinement template 0 (T.88 §7.4.3.1.3).
-    if (p.sd_refagg && p.sdr_template == 0) {
-        for (int i = 0; i < 4; ++i) {
-            if (off >= body.size())
-                throw std::invalid_argument("jbig2: truncated SDRAT pixels");
-            p.sdrat[i] = static_cast<std::int8_t>(
-                std::to_integer<std::uint8_t>(body[off]));
-            ++off;
+    std::int8_t rat[4] = {0};
+    if (refagg && sdrtemplate == 0) {
+        for (int i = 0; i < 4; ++i) rat[i] = static_cast<std::int8_t>(U8(body, off + static_cast<std::size_t>(i)));
+        off += 4;
+    }
+    const std::uint32_t num_ex = U32(body, off);
+    const std::uint32_t num_new = U32(body, off + 4);
+    off += 8;
+    if (num_new > (1u << 20)) Fail("too many new symbols");
+
+    const std::vector<const Bitmap*> inputs = CollectSymbols(st, sh.refs);
+    const std::vector<const HuffTable*> custom = CollectTables(st, sh.refs);
+    TablePicker pick{custom};
+    const HuffTable* t_dh = nullptr;
+    const HuffTable* t_dw = nullptr;
+    const HuffTable* t_bmsize = nullptr;
+    const HuffTable* t_agginst = nullptr;
+    if (huff) {
+        t_dh = &pick.Pick(sel_dh, {4, 5, 0, 0});
+        t_dw = &pick.Pick(sel_dw, {2, 3, 0, 0});
+        t_bmsize = &pick.Pick(sel_bmsize, {1, 0});
+        t_agginst = &pick.Pick(sel_agginst, {1, 0});
+    }
+
+    std::span<const std::byte> data = body.subspan(std::min(off, body.size()));
+    MQDecoder mq;
+    std::optional<BitReader> br;
+    if (huff) br.emplace(data);
+    else mq.Init(data);
+    Coder cd{huff ? nullptr : &mq, huff ? &*br : nullptr};
+
+    ArithInt IADH, IADW, IAEX, IAAI;
+    std::vector<MQState> gb, gr;
+    if (!huff && !refagg) gb.assign(GenericContextSize(sdtemplate), MQState{});
+    if (refagg) gr.assign(kRefinementContextSize, MQState{});
+    const int symcodelen = CeilLog2(static_cast<std::uint32_t>(inputs.size()) + num_new);
+    TextCtx tcx(symcodelen);
+
+    std::vector<std::shared_ptr<const Bitmap>> created;
+    std::vector<const Bitmap*> all = inputs;
+    auto add = [&](Bitmap b) {
+        created.push_back(std::make_shared<const Bitmap>(std::move(b)));
+        all.push_back(created.back().get());
+    };
+    auto read_int = [&](ArithInt& a, const HuffTable* t, std::int32_t& v) {
+        return huff ? t->Decode(*br, v) : a.Decode(mq, v);
+    };
+
+    std::int64_t hcheight = 0;
+    while (created.size() < num_new) {
+        std::int32_t dh = 0;
+        if (!read_int(IADH, t_dh, dh)) Fail("OOB height class delta");
+        hcheight += dh;
+        if (hcheight <= 0 || hcheight > (1 << 24)) Fail("invalid symbol height class");
+        std::int64_t symwidth = 0, totwidth = 0;
+        std::vector<int> class_widths;
+        for (;;) {
+            std::int32_t dw = 0;
+            if (!read_int(IADW, t_dw, dw)) break;  // OOB: end of height class
+            if (created.size() + class_widths.size() >= num_new) Fail("too many symbols in height class");
+            symwidth += dw;
+            if (symwidth < 0 || symwidth > (1 << 24)) Fail("invalid symbol width");
+            totwidth += symwidth;
+            const int w = static_cast<int>(symwidth), h = static_cast<int>(hcheight);
+            if (huff && !refagg) {
+                class_widths.push_back(w);  // decoded collectively below
+                continue;
+            }
+            if (!refagg) {
+                add(DecodeGenericArith(mq, gb, gp, w, h));
+                continue;
+            }
+            // Refinement / aggregate coding (§6.5.8.2).
+            std::int32_t ninst = 0;
+            if (!read_int(IAAI, t_agginst, ninst)) Fail("OOB aggregate instance count");
+            if (ninst == 1) {
+                std::uint32_t id;
+                std::int32_t rdx = 0, rdy = 0;
+                if (huff) {
+                    id = br->Bits(symcodelen);
+                    if (!StandardTable(15).Decode(*br, rdx) || !StandardTable(15).Decode(*br, rdy)) Fail("bad RDX/RDY");
+                    std::int32_t bmsize = 0;
+                    if (!StandardTable(1).Decode(*br, bmsize)) Fail("bad BMSIZE");
+                    br->Align();
+                    if (id >= all.size()) Fail("refinement references unknown symbol");
+                    std::span<const std::byte> rest = br->Rest();
+                    MQDecoder rmq(rest.subspan(0, std::min<std::size_t>(rest.size(), static_cast<std::size_t>(bmsize))));
+                    add(DecodeRefinement(rmq, gr, sdrtemplate, false, rat, *all[id], rdx, rdy, w, h));
+                    br->SkipBytes(static_cast<std::size_t>(bmsize));
+                } else {
+                    id = tcx.IAID.Decode(mq);
+                    if (!tcx.IARDX.Decode(mq, rdx) || !tcx.IARDY.Decode(mq, rdy)) Fail("bad RDX/RDY");
+                    if (id >= all.size()) Fail("refinement references unknown symbol");
+                    add(DecodeRefinement(mq, gr, sdrtemplate, false, rat, *all[id], rdx, rdy, w, h));
+                }
+            } else {
+                TextParams tp;
+                tp.width = w;
+                tp.height = h;
+                tp.huff = huff;
+                tp.refine = true;
+                tp.num_instances = static_cast<std::uint32_t>(ninst);
+                tp.r_template = sdrtemplate;
+                std::copy(rat, rat + 4, tp.rat);
+                HuffTable symcodes;
+                if (huff) {
+                    // §6.5.8.2.2: fixed tables and fixed-length symbol codes.
+                    tp.fs = &StandardTable(6);
+                    tp.ds = &StandardTable(8);
+                    tp.dt = &StandardTable(11);
+                    tp.rdw = tp.rdh = tp.rdx = tp.rdy = &StandardTable(15);
+                    tp.rsize = &StandardTable(1);
+                    std::vector<HuffLine> lines;
+                    for (std::size_t k = 0; k < inputs.size() + num_new; ++k) {
+                        lines.push_back(HuffLine{symcodelen, 0, static_cast<std::int32_t>(k), 0});
+                    }
+                    symcodes = HuffTable(std::move(lines));
+                    tp.symcodes = &symcodes;
+                }
+                add(DecodeText(cd, &tcx, gr, tp, all));
+            }
+        }
+        if (huff && !refagg && !class_widths.empty()) {
+            // Collective bitmap of the height class (§6.5.9).
+            std::int32_t bmsize = 0;
+            if (!t_bmsize->Decode(*br, bmsize)) Fail("OOB BMSIZE");
+            br->Align();
+            Bitmap coll;
+            std::span<const std::byte> rest = br->Rest();
+            if (bmsize == 0) {
+                coll = MakeBitmap(static_cast<int>(totwidth), static_cast<int>(hcheight), 0);
+                const std::size_t need = coll.bits.size();
+                if (rest.size() < need) Fail("truncated uncompressed collective bitmap");
+                std::memcpy(coll.bits.data(), rest.data(), need);
+                br->SkipBytes(need);
+            } else {
+                coll = DecodeMmrBitmap(rest.subspan(0, std::min<std::size_t>(rest.size(), static_cast<std::size_t>(bmsize))),
+                                       static_cast<int>(totwidth), static_cast<int>(hcheight), nullptr);
+                br->SkipBytes(static_cast<std::size_t>(bmsize));
+            }
+            int x0 = 0;
+            for (int w : class_widths) {
+                Bitmap s = MakeBitmap(w, static_cast<int>(hcheight), 0);
+                for (int y = 0; y < s.height; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        if (BmGet(coll, x0 + x, y)) BmSet(s, x, y, 1);
+                    }
+                }
+                add(std::move(s));
+                x0 += w;
+            }
         }
     }
-    if (off + 8 > body.size())
-        throw std::invalid_argument("jbig2: truncated symbol dict counts");
-    p.num_ex_syms  = ReadU32BE(body.data() + off);
-    p.num_new_syms = ReadU32BE(body.data() + off + 4);
-    off += 8;
-    const auto inputs = GatherInputSymbols(sh.referred_to, dicts);
-    return DecodeSymbolDict(body.subspan(off), p, inputs);
+
+    // Export flags (§6.5.10).
+    SymbolDict out;
+    std::size_t i = 0;
+    int exflag = 0;
+    int empty_runs = 0;
+    const std::size_t total = inputs.size() + created.size();
+    std::vector<bool> exported(total, false);
+    while (i < total) {
+        std::int32_t run = 0;
+        if (huff) {
+            if (!StandardTable(1).Decode(*br, run)) Fail("OOB export run");
+        } else if (!IAEX.Decode(mq, run)) {
+            Fail("OOB export run");
+        }
+        if (run < 0) Fail("negative export run");
+        if (run == 0 && ++empty_runs > 1000) Fail("too many empty export runs");
+        const std::size_t n = std::min<std::size_t>(static_cast<std::size_t>(run), total - i);
+        if (exflag) for (std::size_t k = 0; k < n; ++k) exported[i + k] = true;
+        i += n;
+        exflag ^= 1;
+    }
+    for (std::size_t k = 0; k < total; ++k) {
+        if (!exported[k]) continue;
+        if (k < inputs.size()) {
+            // Re-export an input symbol: share its bitmap.
+            out.symbols.push_back(std::make_shared<const Bitmap>(*inputs[k]));
+        } else {
+            out.symbols.push_back(created[k - inputs.size()]);
+        }
+    }
+    (void)num_ex;
+    return out;
 }
 
-// Decode a text region and composite it onto the page bitmap.
-void DispatchTextRegion(std::span<const std::byte> body,
-                        const SegmentHeader& sh, const SymbolRegistry& dicts,
-                        Bitmap& page) {
-    const RegionHeader rh = ParseRegionHeader(body);
-    if (body.size() < 19)
-        throw std::invalid_argument("jbig2: short text region segment");
-    const std::uint16_t flags =
-        (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(body[17])) << 8)
-        | std::to_integer<std::uint8_t>(body[18]);
-    if (flags & 1u)
-        throw std::invalid_argument(
-            "jbig2: Huffman-coded text region deferred to v3");
-    TextRegionParams p;
-    p.width       = static_cast<int>(rh.width);
-    p.height      = static_cast<int>(rh.height);
-    p.ref_corner  = (flags >> 4) & 3u;
-    p.transposed  = (flags >> 6) & 1u;
-    p.sb_comb_op  = (flags >> 7) & 3u;
-    p.def_pixel   = (flags >> 9) & 1u;
-    int sbds_offset = (flags >> 10) & 0x1Fu;
-    if (sbds_offset > 15) sbds_offset -= 32;  // signed 5-bit
-    p.sbds_offset = sbds_offset;
-    p.sb_strips   = 1 << ((flags >> 2) & 3u);
-    p.sb_refine   = (flags >> 1) & 1u;
-    p.sbr_template = (flags >> 15) & 1u;
-
+// §7.4.4: text region segment.
+Bitmap TextRegionSegment(State& st, const SegmentHeader& sh, std::span<const std::byte> body, const RegionInfo& ri) {
+    const std::uint16_t flags = U16(body, 17);
+    TextParams p;
+    p.width = static_cast<int>(ri.width);
+    p.height = static_cast<int>(ri.height);
+    p.huff = flags & 1;
+    p.refine = (flags >> 1) & 1;
+    p.log_strips = (flags >> 2) & 3;
+    p.ref_corner = (flags >> 4) & 3;
+    p.transposed = (flags >> 6) & 1;
+    p.comb_op = (flags >> 7) & 3;
+    p.def_pixel = (flags >> 9) & 1;
+    int dso = (flags >> 10) & 0x1F;
+    if (dso > 15) dso -= 32;
+    p.ds_offset = dso;
+    p.r_template = (flags >> 15) & 1;
     std::size_t off = 19;
-    // SBRAT — refinement AT pixels, present only when SBREFINE is set
-    // with the refinement template 0 (T.88 §7.4.4.1.2); they precede
-    // SBNUMINSTANCES, so omitting them mis-reads the instance count.
-    if (p.sb_refine && p.sbr_template == 0) {
-        for (int i = 0; i < 4; ++i) {
-            if (off >= body.size())
-                throw std::invalid_argument("jbig2: truncated SBRAT pixels");
-            p.sbrat[i] = static_cast<std::int8_t>(
-                std::to_integer<std::uint8_t>(body[off]));
-            ++off;
-        }
+    std::uint16_t hflags = 0;
+    if (p.huff) {
+        hflags = U16(body, off);
+        off += 2;
     }
-    if (off + 4 > body.size())
-        throw std::invalid_argument("jbig2: truncated text region instance count");
-    p.num_instances = ReadU32BE(body.data() + off);
+    if (p.refine && p.r_template == 0) {
+        for (int i = 0; i < 4; ++i) p.rat[i] = static_cast<std::int8_t>(U8(body, off + static_cast<std::size_t>(i)));
+        off += 4;
+    }
+    p.num_instances = U32(body, off);
     off += 4;
 
-    const auto symbols = GatherInputSymbols(sh.referred_to, dicts);
-    const Bitmap region = DecodeTextRegion(body.subspan(off), p, symbols);
-    CombineBitmap(page, region, static_cast<int>(rh.x),
-                  static_cast<int>(rh.y), rh.ext_combination_op & 3);
-}
-
-std::string SegTypeName(std::uint8_t t) {
-    switch (t) {
-        case  0: return "symbol dictionary (v2)";
-        case  4: case 6: case 7: return "text region (v2)";
-        case 16: return "pattern dictionary (v3)";
-        case 20: case 22: case 23: return "halftone region (v3)";
-        case 36: return "intermediate generic region";
-        case 40: case 42: case 43: return "refinement region (v3)";
-        case 53: return "tables segment";
-        default: return "unknown";
+    const std::vector<const Bitmap*> symbols = CollectSymbols(st, sh.refs);
+    std::span<const std::byte> data = body.subspan(std::min(off, body.size()));
+    std::vector<MQState> gr;
+    if (p.refine) gr.assign(kRefinementContextSize, MQState{});
+    if (!p.huff) {
+        MQDecoder mq(data);
+        TextCtx cx(CeilLog2(static_cast<std::uint32_t>(symbols.size())));
+        return DecodeText(Coder{&mq, nullptr}, &cx, gr, p, symbols);
     }
+    const std::vector<const HuffTable*> custom = CollectTables(st, sh.refs);
+    TablePicker pick{custom};
+    p.fs = &pick.Pick(hflags & 3, {6, 7, 0, 0});
+    p.ds = &pick.Pick((hflags >> 2) & 3, {8, 9, 10, 0});
+    p.dt = &pick.Pick((hflags >> 4) & 3, {11, 12, 13, 0});
+    p.rdw = &pick.Pick((hflags >> 6) & 3, {14, 15, 0, 0});
+    p.rdh = &pick.Pick((hflags >> 8) & 3, {14, 15, 0, 0});
+    p.rdx = &pick.Pick((hflags >> 10) & 3, {14, 15, 0, 0});
+    p.rdy = &pick.Pick((hflags >> 12) & 3, {14, 15, 0, 0});
+    p.rsize = &pick.Pick((hflags >> 14) & 1, {1, 0});
+    BitReader br(data);
+    const HuffTable symcodes = ReadSymbolIdTable(br, static_cast<std::uint32_t>(symbols.size()));
+    p.symcodes = &symcodes;
+    return DecodeText(Coder{nullptr, &br}, nullptr, gr, p, symbols);
 }
 
-}  // namespace
+// §7.4.5 / §6.7: pattern dictionary segment.
+std::vector<std::shared_ptr<const Bitmap>> PatternDictSegment(std::span<const std::byte> body) {
+    const std::uint8_t flags = U8(body, 0);
+    GenericParams gp;
+    gp.mmr = flags & 1;
+    gp.gbtemplate = (flags >> 1) & 3;
+    const int pw = U8(body, 1), ph = U8(body, 2);
+    const std::uint32_t graymax = U32(body, 3);
+    if (pw == 0 || ph == 0 || graymax > (1u << 16)) Fail("invalid pattern dictionary");
+    // §6.7.5: AT pixels of the collective bitmap.
+    gp.gbat[0] = static_cast<std::int8_t>(-pw);
+    gp.gbat[1] = 0;
+    if (gp.gbtemplate == 0) {
+        gp.gbat[2] = -3; gp.gbat[3] = -1;
+        gp.gbat[4] = 2;  gp.gbat[5] = -2;
+        gp.gbat[6] = -2; gp.gbat[7] = -2;
+    }
+    const int cw = static_cast<int>((graymax + 1) * static_cast<std::uint32_t>(pw));
+    const Bitmap coll = DecodeGenericRegion(body.subspan(7), gp, cw, ph);
+    std::vector<std::shared_ptr<const Bitmap>> out;
+    for (std::uint32_t g = 0; g <= graymax; ++g) {
+        Bitmap b = MakeBitmap(pw, ph, 0);
+        for (int y = 0; y < ph; ++y) {
+            for (int x = 0; x < pw; ++x) {
+                if (BmGet(coll, static_cast<int>(g) * pw + x, y)) BmSet(b, x, y, 1);
+            }
+        }
+        out.push_back(std::make_shared<const Bitmap>(std::move(b)));
+    }
+    return out;
+}
 
+// §7.4.5 / §6.6: halftone region segment.
+Bitmap HalftoneRegionSegment(State& st, const SegmentHeader& sh, std::span<const std::byte> body,
+                             const RegionInfo& ri) {
+    const std::uint8_t flags = U8(body, 17);
+    const bool mmr = flags & 1;
+    const int htemplate = (flags >> 1) & 3;
+    const bool enableskip = (flags >> 3) & 1;
+    const int combop = (flags >> 4) & 7;
+    const int defpixel = (flags >> 7) & 1;
+    const std::uint32_t gw = U32(body, 18), gh = U32(body, 22);
+    const std::int32_t gx = static_cast<std::int32_t>(U32(body, 26));
+    const std::int32_t gy = static_cast<std::int32_t>(U32(body, 30));
+    const int rx = U16(body, 34), ry = U16(body, 36);
+    if (static_cast<std::uint64_t>(gw) * gh > (std::uint64_t{1} << 26)) Fail("halftone grid too large");
 
-namespace {
+    const std::vector<std::shared_ptr<const Bitmap>>* pats = nullptr;
+    for (std::uint32_t r : sh.refs) {
+        auto it = st.patterns.find(r);
+        if (it != st.patterns.end()) {
+            pats = &it->second;
+            break;
+        }
+    }
+    if (!pats || pats->empty()) Fail("halftone region without a pattern dictionary");
+    const int pw = (*pats)[0]->width, ph = (*pats)[0]->height;
+    const int bpp = CeilLog2(static_cast<std::uint32_t>(pats->size()));  // 0 for a single pattern
 
-// Walk one segment stream (globals or page), updating the shared
-// state. Symbol dictionaries register their exported symbols by
-// segment number so later text regions (in either stream) resolve
-// their referred-to dictionaries.
-void ProcessSegments(std::span<const std::byte> stream,
-                     SymbolRegistry& dicts, PageInfo& pi,
-                     bool& seen_page_info, Bitmap& page) {
+    Bitmap region = MakeBitmap(static_cast<int>(ri.width), static_cast<int>(ri.height), defpixel);
+    const int igw = static_cast<int>(gw), igh = static_cast<int>(gh);
+
+    // Skip mask (§6.6.5.1): grid cells whose pattern lies wholly outside.
+    Bitmap skip;
+    if (enableskip) {
+        skip = MakeBitmap(igw, igh, 0);
+        for (int mg = 0; mg < igh; ++mg) {
+            for (int ng = 0; ng < igw; ++ng) {
+                const std::int64_t x = (static_cast<std::int64_t>(gx) + static_cast<std::int64_t>(mg) * ry +
+                                        static_cast<std::int64_t>(ng) * rx) >> 8;
+                const std::int64_t y = (static_cast<std::int64_t>(gy) + static_cast<std::int64_t>(mg) * rx -
+                                        static_cast<std::int64_t>(ng) * ry) >> 8;
+                if (x + pw <= 0 || x >= region.width || y + ph <= 0 || y >= region.height) BmSet(skip, ng, mg, 1);
+            }
+        }
+    }
+
+    // Gray-scale image (Annex C.5): bit-planes MSB first, Gray-coded.
+    std::span<const std::byte> data = body.subspan(38);
+    std::vector<Bitmap> planes(static_cast<std::size_t>(bpp));
+    GenericParams gp;
+    gp.mmr = mmr;
+    gp.gbtemplate = htemplate;
+    if (htemplate <= 1) { gp.gbat[0] = 3; gp.gbat[1] = -1; }
+    else { gp.gbat[0] = 2; gp.gbat[1] = -1; }
+    if (htemplate == 0) {
+        gp.gbat[2] = -3; gp.gbat[3] = -1;
+        gp.gbat[4] = 2;  gp.gbat[5] = -2;
+        gp.gbat[6] = -2; gp.gbat[7] = -2;
+    }
+    MQDecoder mq;
+    std::vector<MQState> stats;
+    if (!mmr) {
+        mq.Init(data);
+        stats.assign(GenericContextSize(htemplate), MQState{});
+    }
+    std::size_t pos = 0;
+    for (int j = bpp - 1; j >= 0; --j) {
+        Bitmap& pl = planes[static_cast<std::size_t>(j)];
+        if (mmr) {
+            std::size_t used = 0;
+            pl = DecodeMmrBitmap(data.subspan(std::min(pos, data.size())), igw, igh, &used);
+            pos += used;
+        } else {
+            pl = MakeBitmap(igw, igh, 0);
+            // Generic decoding with USESKIP (§6.2.5.7 / C.5 step 3).
+            for (int y = 0; y < igh; ++y) {
+                for (int x = 0; x < igw; ++x) {
+                    if (enableskip && BmGet(skip, x, y)) continue;
+                    if (mq.Decode(stats[GenericContext(pl, x, y, htemplate, gp.gbat)])) BmSet(pl, x, y, 1);
+                }
+            }
+        }
+        if (j + 1 < bpp) {
+            const Bitmap& above = planes[static_cast<std::size_t>(j + 1)];
+            for (std::size_t k = 0; k < pl.bits.size(); ++k) pl.bits[k] ^= above.bits[k];
+        }
+    }
+
+    // Render the grid (§6.6.5.2).
+    for (int mg = 0; mg < igh; ++mg) {
+        for (int ng = 0; ng < igw; ++ng) {
+            if (enableskip && BmGet(skip, ng, mg)) continue;
+            std::uint32_t g = 0;
+            for (int j = bpp - 1; j >= 0; --j) g = (g << 1) | static_cast<std::uint32_t>(BmGet(planes[static_cast<std::size_t>(j)], ng, mg));
+            g = std::min<std::uint32_t>(g, static_cast<std::uint32_t>(pats->size() - 1));
+            const std::int64_t x = (static_cast<std::int64_t>(gx) + static_cast<std::int64_t>(mg) * ry +
+                                    static_cast<std::int64_t>(ng) * rx) >> 8;
+            const std::int64_t y = (static_cast<std::int64_t>(gy) + static_cast<std::int64_t>(mg) * rx -
+                                    static_cast<std::int64_t>(ng) * ry) >> 8;
+            Combine(region, *(*pats)[g], static_cast<int>(x), static_cast<int>(y), combop);
+        }
+    }
+    return region;
+}
+
+// Walk one segment stream (the globals or the page stream).
+void ProcessSegments(std::span<const std::byte> stream, State& st, bool globals) {
     const std::byte* p = stream.data();
     const std::byte* end = p + stream.size();
-    while (p < end) {
+    while (p < end && !st.page_done) {
         const SegmentHeader sh = ParseSegmentHeader(p, end);
         p += sh.header_bytes;
-        if (static_cast<std::size_t>(end - p) < sh.data_length) {
-            throw std::invalid_argument(
-                "jbig2: segment data truncated (announced "
-                "data_length exceeds remaining bytes)");
+        const bool unknown_length = sh.length == 0xFFFFFFFFu;
+        std::size_t len;
+        if (unknown_length) {
+            if (sh.type != 38 && sh.type != 39) Fail("unknown data length outside an immediate generic region");
+            len = UnknownGenericLength(p, end);
+        } else {
+            len = sh.length;
         }
-        std::span<const std::byte> body{p, sh.data_length};
+        if (static_cast<std::size_t>(end - p) < len) Fail("segment data truncated");
+        const std::span<const std::byte> body{p, len};
+        p += len;
 
-        switch (sh.segment_type) {
-            case 48: {  // page information
-                if (seen_page_info)
-                    throw std::invalid_argument(
-                        "jbig2: multiple page-info segments not supported");
-                pi = ParsePageInfo(body);
-                page = MakeBitmap(static_cast<int>(pi.width),
-                                  static_cast<int>(pi.height),
-                                  pi.default_pixel_value);
-                seen_page_info = true;
-                break;
-            }
-            case 0: {  // symbol dictionary
-                dicts[sh.segment_number] =
-                    DispatchSymbolDict(body, sh, dicts);
-                break;
-            }
-            case 4:    // intermediate text region
-            case 6:    // immediate text region
-            case 7: {  // immediate lossless text region
-                if (!seen_page_info)
-                    throw std::invalid_argument(
-                        "jbig2: text region before page-info segment");
-                DispatchTextRegion(body, sh, dicts, page);
-                break;
-            }
-            case 38:    // immediate generic region
-            case 39: {  // immediate lossless generic region
-                if (!seen_page_info)
-                    throw std::invalid_argument(
-                        "jbig2: generic region before page-info segment");
-                DispatchGenericRegion(body, page.bits, page.width, page.height);
-                break;
-            }
-            case 49:    // end of page
-            case 50:    // end of stripe
-            case 51:    // end of file
-                break;  // accept gracefully
+        // Only the first page's segments (and global ones) count.
+        if (sh.page != 0 && st.have_page && sh.page != st.page_number) continue;
+        if (sh.page != 0 && !st.have_page && sh.type != 48 && !globals) {
+            // A region before any page information is ill-formed; skip.
+            if (sh.type != 0 && sh.type != 16 && sh.type != 53) continue;
+        }
 
+        switch (sh.type) {
+            case 48: {  // page information (§7.4.8)
+                if (st.have_page) {
+                    if (sh.page != st.page_number) continue;
+                    Fail("multiple page-information segments for one page");
+                }
+                if (body.size() < 19) Fail("page information segment too short");
+                st.have_page = true;
+                st.page_number = sh.page;
+                st.page_width = U32(body, 0);
+                st.page_height = U32(body, 4);
+                const std::uint8_t pflags = U8(body, 16);
+                st.page_default = (pflags >> 2) & 1;
+                if (st.page_width == 0 || st.page_width > (1u << 24)) Fail("invalid page width");
+                if (st.page_height == 0 || (st.page_height > (1u << 24) && st.page_height != 0xFFFFFFFFu)) {
+                    Fail("invalid page height");
+                }
+                st.page = MakeBitmap(static_cast<int>(st.page_width),
+                                     st.page_height == 0xFFFFFFFFu ? 0 : static_cast<int>(st.page_height),
+                                     st.page_default);
+                break;
+            }
+            case 0:  // symbol dictionary
+                st.dicts[sh.number] = SymbolDictSegment(st, sh, body);
+                break;
+            case 16:  // pattern dictionary
+                st.patterns[sh.number] = PatternDictSegment(body);
+                break;
+            case 53:  // code table
+                st.tables[sh.number] = ParseCodeTable(body);
+                break;
+            case 4: case 6: case 7:          // text region
+            case 20: case 22: case 23:       // halftone region
+            case 36: case 38: case 39:       // generic region
+            case 40: case 42: case 43: {     // generic refinement region
+                if (!st.have_page) Fail("region segment before page information");
+                RegionInfo ri = ParseRegionInfo(body);
+                Bitmap bm;
+                if (sh.type <= 7) bm = TextRegionSegment(st, sh, body, ri);
+                else if (sh.type <= 23) bm = HalftoneRegionSegment(st, sh, body, ri);
+                else if (sh.type <= 39) bm = GenericRegionSegment(body, ri, unknown_length);
+                else bm = RefinementRegionSegment(st, sh, body, ri);
+                const bool intermediate = (sh.type == 4 || sh.type == 20 || sh.type == 36 || sh.type == 40);
+                if (intermediate) st.intermediate[sh.number] = std::move(bm);
+                else PlaceRegion(st, bm, ri);
+                break;
+            }
+            case 49:  // end of page
+                if (sh.page == st.page_number) st.page_done = true;
+                break;
+            case 50:  // end of stripe (§7.4.10): rows up to this one exist
+                if (body.size() >= 4) {
+                    const std::uint32_t row = U32(body, 0);
+                    st.striped_end = std::max(st.striped_end, row + 1);
+                    EnsurePageRows(st, row + 1);
+                }
+                break;
             default:
-                throw std::invalid_argument(
-                    "jbig2: segment type " +
-                    std::to_string(sh.segment_type) + " (" +
-                    SegTypeName(sh.segment_type) +
-                    ") not supported; see "
-                    "the project spec v2/v3 roadmap");
+                // End of file, profiles, extensions, colour palettes:
+                // nothing to draw.
+                break;
         }
-        p += sh.data_length;
     }
 }
 
 }  // namespace
 
-DecodedImage Decode(std::span<const std::byte> page,
-                    std::span<const std::byte> globals) {
-    if (page.empty()) {
-        throw std::invalid_argument("jbig2: empty input (no segments)");
-    }
-
-    SymbolRegistry dicts;
-    PageInfo pi{};
-    bool seen_page_info = false;
-    Bitmap page_bm;
-
-    // Globals (symbol dictionaries + tables) are processed first so
-    // page text regions can reference them.
-    if (!globals.empty())
-        ProcessSegments(globals, dicts, pi, seen_page_info, page_bm);
-    ProcessSegments(page, dicts, pi, seen_page_info, page_bm);
-
-    if (!seen_page_info) {
-        throw std::invalid_argument(
-            "jbig2: stream contains no page-info segment");
-    }
+DecodedImage Decode(std::span<const std::byte> page, std::span<const std::byte> globals) {
+    if (page.empty()) Fail("empty input (no segments)");
+    State st;
+    if (!globals.empty()) ProcessSegments(globals, st, true);
+    ProcessSegments(page, st, false);
+    if (!st.have_page) Fail("stream contains no page-information segment");
 
     DecodedImage out{};
-    out.width = pi.width;
-    out.height = pi.height;
+    out.width = st.page_width;
+    out.height = static_cast<std::uint32_t>(st.page.height);
     out.components = 1;
-    out.pixels = std::move(page_bm.bits);
+    out.pixels = std::move(st.page.bits);
     return out;
 }
 

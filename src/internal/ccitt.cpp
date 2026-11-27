@@ -94,6 +94,11 @@ public:
         return pos_ >= data_.size() && buffer_bits_ == 0;
     }
 
+    // Bits taken from the input so far (consumed, not merely buffered).
+    std::size_t ConsumedBits() const {
+        return pos_ * 8 - static_cast<std::size_t>(buffer_bits_);
+    }
+
     int BitsAvailable() const {
         return buffer_bits_ +
                static_cast<int>((data_.size() - pos_) * 8);
@@ -863,6 +868,33 @@ DecodedImage Decode(std::span<const std::byte> stream,
     out.width = params.Columns;
     out.height = static_cast<std::uint32_t>(rows.size());
     PackBits(rows, columns, params.BlackIs1, out.bits);
+    return out;
+}
+
+std::vector<std::byte> DecodeMmr(std::span<const std::byte> data,
+                                 std::uint32_t columns, std::uint32_t rows,
+                                 std::size_t* consumed) {
+    if (columns == 0) throw std::runtime_error("CCITT: MMR width must be > 0");
+    const int bytes_per_row = static_cast<int>((columns + 7) / 8);
+    std::vector<std::byte> out(static_cast<std::size_t>(bytes_per_row) * rows, std::byte{0});
+    BitReader r(data);
+    std::vector<int> ref_changes, cur_changes;
+    std::vector<std::uint8_t> row;
+    const std::uint32_t eofb = (static_cast<std::uint32_t>(kEOL) << 12) | kEOL;
+    for (std::uint32_t y = 0; y < rows; ++y) {
+        if (r.BitsAvailable() <= 0 || r.Peek(24) == eofb) break;
+        DecodeRow2D(r, static_cast<int>(columns), ref_changes, cur_changes, row);
+        ref_changes = cur_changes;
+        for (std::uint32_t x = 0; x < columns; ++x) {
+            if (row[x]) {
+                out[static_cast<std::size_t>(y) * bytes_per_row + x / 8] |=
+                    std::byte{static_cast<std::uint8_t>(0x80u >> (x % 8))};
+            }
+        }
+    }
+    // An EOFB after the last row is part of the coded data (T.88 §6.2.6).
+    if (r.BitsAvailable() >= 24 && r.Peek(24) == eofb) r.Consume(24);
+    if (consumed) *consumed = std::min(data.size(), (r.ConsumedBits() + 7) / 8);
     return out;
 }
 

@@ -25,12 +25,21 @@ may change in any release.
   files (`pclr`/`cmap`), channel definitions (`cdef`) and ICC colour boxes. These images used to
   render blank. A truncated codestream now decodes as far as its data goes instead of failing.
 - `/SMaskInData` on a JPEG 2000 image: its opacity channel becomes the image's soft mask.
+- JBIG2 (`/JBIG2Decode`) images now decode with the full ITU-T T.88 segment set: Huffman-coded
+  symbol dictionaries and text regions (standard tables B.1-B.15 and custom code tables), MMR
+  generic regions, pattern dictionaries and halftone regions, standalone and intermediate
+  refinement regions, the REPLACE combination operator, striped pages of unknown height with
+  unknown-length generic regions, and streams that carry several pages (the first is decoded).
+  These images used to render blank.
 
 ### Fixed
 
 - Images with a soft mask (`/SMask`) are composited with straight alpha. Their partly transparent
   pixels used to come out too light, because the colour was not weighted by the mask.
 - JPEG 2000 decoding is about 40% faster.
+- JBIG2 generic regions placed away from the page origin, or over existing page content, decode
+  correctly: their context pixels came from the page instead of the region, and typical
+  prediction used a separate context. Region combination operators other than OR were ignored.
 
 ## [26.11] - 2026-11-27
 

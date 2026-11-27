@@ -40,6 +40,16 @@ DecodedImage Decode(std::span<const std::byte> stream,
 // and appends EOFB (G4) / RTC (G3) when EndOfBlock. image.width -> Columns,
 // image.height -> Rows. Throws std::runtime_error on K > 0 (mixed 1D/2D not
 // implemented) or a raster smaller than width*height.
+// Decode a T.6 (MMR) coded bitmap as JBIG2 embeds it (ITU-T T.88
+// §6.2.6): `rows` rows of `columns` pixels, packed MSB-first with
+// 1 = black. Decoding stops early at an EOFB (the rest stays white); an
+// EOFB right after the last row is consumed too. `consumed`, when
+// non-null, receives the number of input bytes used, rounded up to a
+// whole byte.
+std::vector<std::byte> DecodeMmr(std::span<const std::byte> data,
+                                 std::uint32_t columns, std::uint32_t rows,
+                                 std::size_t* consumed = nullptr);
+
 std::vector<std::byte> Encode(const DecodedImage& image,
                               const Params& params);
 
