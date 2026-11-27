@@ -183,10 +183,13 @@ def composite_numpy(dst_w, dst_h, src_w, src_h, ctm, alpha, src_pixels):
                         elif v_pix >= src_h:
                             v_pix = src_h - 1
                         s = src_pixels[v_pix, u_pix]
-                        sum_r += s[0] / 255.0
-                        sum_g += s[1] / 255.0
-                        sum_b += s[2] / 255.0
-                        sum_a += s[3] / 255.0
+                        # Straight alpha: weight colour by the sample's
+                        # alpha so the sums are premultiplied.
+                        a01 = s[3] / 255.0
+                        sum_r += s[0] / 255.0 * a01
+                        sum_g += s[1] / 255.0 * a01
+                        sum_b += s[2] / 255.0 * a01
+                        sum_a += a01
                     # else: outside the unit rect → contributes zero
                     # to BOTH numerator AND alpha.
 

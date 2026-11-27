@@ -172,10 +172,15 @@ void Composite(foundation::rasterizer::Raster& dst,
                         std::uint8_t>(src.pixels[s_idx + 2]);
                     const std::uint8_t sa = std::to_integer<
                         std::uint8_t>(src.pixels[s_idx + 3]);
-                    sum_r += sr / 255.0;
-                    sum_g += sg / 255.0;
-                    sum_b += sb / 255.0;
-                    sum_a += sa / 255.0;
+                    // Decoded images carry straight (non-premultiplied)
+                    // alpha (/SMask, /SMaskInData): weight each sample's
+                    // colour by its own alpha so the sums are
+                    // premultiplied, which the src-over below expects.
+                    const double a01 = sa / 255.0;
+                    sum_r += sr / 255.0 * a01;
+                    sum_g += sg / 255.0 * a01;
+                    sum_b += sb / 255.0 * a01;
+                    sum_a += a01;
                 }
             }
 
@@ -195,8 +200,9 @@ void Composite(foundation::rasterizer::Raster& dst,
             const double da = dst.pixels[d_idx + 3] / 255.0;
             const double inv_eff = 1.0 - eff_a;
 
-            // avg_* are coverage-premultiplied (sum of in-bounds
-            // samples / 16), so the source colour is composited with
+            // avg_* are premultiplied by coverage and by the source
+            // alpha (sum of in-bounds samples / 16), so the source
+            // colour is composited with
             // the GLOBAL alpha only — coverage is already baked into
             // avg_*. Multiplying by eff_a (= avg_a * alpha) here would
             // apply coverage a SECOND time, darkening partial-coverage
