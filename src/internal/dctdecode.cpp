@@ -1,5 +1,6 @@
 #include "dctdecode.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -354,12 +355,19 @@ struct ComponentInfo {
     std::uint32_t height = 0;         // padded sample-plane height (blocks_y*8)
     std::uint32_t actual_width = 0;   // ceil(frame.width  * h / max_h)
     std::uint32_t actual_height = 0;  // ceil(frame.height * v / max_v)
+    // Data units a non-interleaved scan of this component codes (T.81
+    // A.2.2): blocks for DCT modes, samples for lossless.
+    std::uint32_t units_x = 0;
+    std::uint32_t units_y = 0;
     std::vector<std::array<std::int16_t, 64>> coefs;  // row-major per-block
     std::vector<std::uint8_t> samples;                // post-IDCT, level-shifted
+    std::vector<std::int32_t> raw;                    // lossless sample values
 };
 
 struct FrameInfo {
     std::uint8_t precision = 0;
+    bool lossless = false;   // SOF3 (T.81 Annex H)
+    bool jfif = false;       // a JFIF APP0 segment was present
     std::uint32_t height = 0;
     std::uint32_t width = 0;
     bool baseline = true;
@@ -383,11 +391,18 @@ struct FrameInfo {
     }
 };
 
-void ReadSOF(const std::vector<std::uint8_t>& seg, FrameInfo& f, bool baseline) {
+// `mode`: 0 sequential DCT (SOF0/SOF1), 1 progressive (SOF2), 2 lossless
+// (SOF3).
+void ReadSOF(const std::vector<std::uint8_t>& seg, FrameInfo& f, int mode) {
     if (seg.size() < 6) Fail("SOF: header truncated");
-    f.baseline = baseline;
+    f.baseline = (mode == 0);
+    f.lossless = (mode == 2);
     f.precision = seg[0];
-    if (f.precision != 8) {
+    // DCT modes code 8- or 12-bit samples (T.81 Table B.2); lossless
+    // codes 2 to 16 bits.
+    const bool precision_ok = f.lossless ? (f.precision >= 2 && f.precision <= 16)
+                                         : (f.precision == 8 || f.precision == 12);
+    if (!precision_ok) {
         Fail("SOF: unsupported sample precision " + std::to_string(int(f.precision)));
     }
     f.height = (std::uint32_t(seg[1]) << 8) | seg[2];
@@ -418,18 +433,26 @@ void ReadSOF(const std::vector<std::uint8_t>& seg, FrameInfo& f, bool baseline) 
         if (c.h > f.max_h) f.max_h = c.h;
         if (c.v > f.max_v) f.max_v = c.v;
     }
-    // MCU width = max_h * 8; MCU height = max_v * 8.
-    f.mcu_cols = (f.width  + f.max_h * 8u - 1u) / (f.max_h * 8u);
-    f.mcu_rows = (f.height + f.max_v * 8u - 1u) / (f.max_v * 8u);
+    // MCU = max_h x max_v data units: 8x8 blocks, or single samples in
+    // lossless mode (T.81 A.2.4, H.1.2).
+    const std::uint32_t unit = f.lossless ? 1u : 8u;
+    f.mcu_cols = (f.width  + f.max_h * unit - 1u) / (f.max_h * unit);
+    f.mcu_rows = (f.height + f.max_v * unit - 1u) / (f.max_v * unit);
     for (auto& c : f.components) {
         c.blocks_x = f.mcu_cols * c.h;
         c.blocks_y = f.mcu_rows * c.v;
-        c.width  = c.blocks_x * 8u;
-        c.height = c.blocks_y * 8u;
+        c.width  = c.blocks_x * unit;
+        c.height = c.blocks_y * unit;
         c.actual_width  = (f.width  * c.h + f.max_h - 1u) / f.max_h;
         c.actual_height = (f.height * c.v + f.max_v - 1u) / f.max_v;
-        c.coefs.assign(std::size_t(c.blocks_x) * c.blocks_y,
-                       std::array<std::int16_t, 64>{});
+        c.units_x = (c.actual_width  + unit - 1u) / unit;
+        c.units_y = (c.actual_height + unit - 1u) / unit;
+        if (f.lossless) {
+            c.raw.assign(std::size_t(c.width) * c.height, 0);
+        } else {
+            c.coefs.assign(std::size_t(c.blocks_x) * c.blocks_y,
+                           std::array<std::int16_t, 64>{});
+        }
         c.samples.assign(std::size_t(c.width) * c.height, std::uint8_t(0));
     }
 }
@@ -475,7 +498,8 @@ void ReadSOS(const std::vector<std::uint8_t>& seg, const FrameInfo& f, ScanInfo&
     std::uint8_t ahal = seg[off + 2];
     s.ah = std::uint8_t(ahal >> 4);
     s.al = std::uint8_t(ahal & 0x0F);
-    if (s.ss > 63 || s.se > 63 || s.ss > s.se) Fail("SOS: bad spectral selection");
+    // In lossless scans Ss is the predictor and Se is 0 (T.81 B.2.3).
+    if (!f.lossless && (s.ss > 63 || s.se > 63 || s.ss > s.se)) Fail("SOS: bad spectral selection");
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -511,7 +535,9 @@ const CosineTable& Cos() {
     return t;
 }
 
-void InverseDCT8x8(const std::int16_t* coef, std::uint8_t* out, std::ptrdiff_t out_stride) {
+// `precision` 8 or 12: samples are level-shifted by 2^(P-1), clamped to
+// [0, 2^P - 1] and scaled to 8 bits (T.81 A.3.1).
+void InverseDCT8x8(const std::int32_t* coef, std::uint8_t* out, std::ptrdiff_t out_stride, int precision) {
     const auto& c = Cos();
     float tmp[64];
     for (int y = 0; y < 8; ++y) {
@@ -525,9 +551,11 @@ void InverseDCT8x8(const std::int16_t* coef, std::uint8_t* out, std::ptrdiff_t o
         for (int y = 0; y < 8; ++y) {
             float s = 0.0f;
             for (int v = 0; v < 8; ++v) s += c.v[y][v] * tmp[v * 8 + x];
-            float p = s * 0.5f + 128.0f;
+            const int maxv = (1 << precision) - 1;
+            float p = s * 0.5f + float(1 << (precision - 1));
             int iv = int(std::lroundf(p));
-            if (iv < 0) iv = 0; else if (iv > 255) iv = 255;
+            if (iv < 0) iv = 0; else if (iv > maxv) iv = maxv;
+            if (precision != 8) iv = (iv * 255 + maxv / 2) / maxv;
             out[y * out_stride + x] = std::uint8_t(iv);
         }
     }
@@ -539,12 +567,13 @@ void InverseDCT8x8(const std::int16_t* coef, std::uint8_t* out, std::ptrdiff_t o
 
 // Baseline (SOF0): one full-coefficient pass per block per scan.
 // Annex F.2.2.1 — DC differential then 63 AC coefficients in zig-zag.
+// Magnitude categories go up to P+3 (DC) and P+2 (AC) bits (T.81 F.1.2).
 void DecodeBaselineBlock(BitReader& br,
                          const HuffTable& dc_t, const HuffTable& ac_t,
                          std::int16_t* coef_rowmajor,
-                         std::int16_t& dc_pred) {
+                         std::int16_t& dc_pred, int precision) {
     std::uint8_t s = br.DecodeHuff(dc_t);
-    if (s > 11) Fail("DC: magnitude bits > 11");
+    if (s > precision + 3) Fail("DC: magnitude category too large");
     std::int32_t dv = BitReader::Extend(br.Receive(s), s);
     dc_pred = std::int16_t(dc_pred + dv);
 
@@ -559,7 +588,7 @@ void DecodeBaselineBlock(BitReader& br,
             if (r == 15) { k += 16; continue; }  // ZRL
             break;  // EOB
         }
-        if (s_ac > 10) Fail("AC: magnitude bits > 10");
+        if (s_ac > precision + 2) Fail("AC: magnitude category too large");
         k += r;
         if (k >= 64) Fail("AC: zig-zag overrun");
         std::int32_t av = BitReader::Extend(br.Receive(s_ac), s_ac);
@@ -737,12 +766,14 @@ void IterateScan(MarkerStream& ms, BitReader& br,
             }
         }
     } else {
+        // A non-interleaved scan codes ceil(width/8) x ceil(height/8)
+        // blocks of the component, not its MCU-padded grid (T.81 A.2.2).
         const ScanComponent& sc = s.components[0];
         const ComponentInfo& comp = f.components[sc.comp_index];
-        std::uint32_t total = comp.blocks_x * comp.blocks_y;
+        std::uint32_t total = comp.units_x * comp.units_y;
         for (std::uint32_t i = 0; i < total; ++i) {
-            std::uint32_t bxg = i % comp.blocks_x;
-            std::uint32_t byg = i / comp.blocks_x;
+            std::uint32_t bxg = i % comp.units_x;
+            std::uint32_t byg = i / comp.units_x;
             block_fn(0, sc, bxg, byg, dc_pred[0],
                      ps_array ? &ps_array[0] : nullptr);
             ++mcus;
@@ -770,7 +801,7 @@ void DecodeBaselineScan(MarkerStream& ms, BitReader& br,
             std::int16_t& pred, ProgState* /*ps*/) {
             ComponentInfo& comp = f.components[sc.comp_index];
             std::int16_t* coef = comp.coefs[byg * comp.blocks_x + bxg].data();
-            DecodeBaselineBlock(br, dc_tables[sc.td], ac_tables[sc.ta], coef, pred);
+            DecodeBaselineBlock(br, dc_tables[sc.td], ac_tables[sc.ta], coef, pred, f.precision);
         },
         dc_pred, nullptr);
 }
@@ -801,25 +832,137 @@ void DecodeProgressiveScan(MarkerStream& ms, BitReader& br,
         dc_pred, ps.data());
 }
 
+// Lossless scan (T.81 Annex H): each sample is predicted from its left
+// (Ra), upper (Rb) and upper-left (Rc) neighbours and the Huffman-coded
+// difference added modulo 2^16. Ss selects the predictor (Table H.1), Al
+// is the point transform. The first line of the scan and of each restart
+// interval uses Ra, its first sample 2^(P-Pt-1); the first sample of
+// every other line uses Rb (H.1.2.1).
+void DecodeLosslessScan(MarkerStream& ms, BitReader& br, FrameInfo& f, const ScanInfo& s,
+                        const std::array<HuffTable, 4>& dc_tables, std::uint32_t restart_interval) {
+    (void)ms;
+    const int psv = s.ss;
+    const int pt = s.al;
+    if (psv < 1 || psv > 7) Fail("lossless: bad predictor selection");
+    if (pt >= f.precision) Fail("lossless: bad point transform");
+    const std::int32_t initial = std::int32_t(1) << (f.precision - pt - 1);
+    struct Reset { std::uint32_t row = 0, col = 0; };
+    std::array<Reset, 4> reset{};
+
+    auto decode_sample = [&](const ScanComponent& sc, std::uint32_t x, std::uint32_t y) {
+        ComponentInfo& c = f.components[sc.comp_index];
+        const std::size_t w = c.width;
+        auto at = [&](std::uint32_t xx, std::uint32_t yy) { return c.raw[std::size_t(yy) * w + xx]; };
+        const Reset& r = reset[std::size_t(&sc - s.components.data())];
+        std::int32_t pred;
+        if (y == r.row && x == r.col) {
+            pred = initial;
+        } else if (y == r.row) {
+            pred = at(x - 1, y);
+        } else if (x == 0) {
+            pred = at(x, y - 1);
+        } else {
+            const std::int32_t ra = at(x - 1, y), rb = at(x, y - 1), rc = at(x - 1, y - 1);
+            switch (psv) {
+                case 1: pred = ra; break;
+                case 2: pred = rb; break;
+                case 3: pred = rc; break;
+                case 4: pred = ra + rb - rc; break;
+                case 5: pred = ra + ((rb - rc) >> 1); break;
+                case 6: pred = rb + ((ra - rc) >> 1); break;
+                default: pred = (ra + rb) >> 1; break;
+            }
+        }
+        const std::uint8_t ssss = br.DecodeHuff(dc_tables[sc.td]);
+        std::int32_t diff;
+        if (ssss == 16) diff = 32768;
+        else if (ssss > 16) Fail("lossless: difference category > 16");
+        else diff = BitReader::Extend(br.Receive(ssss), ssss);
+        c.raw[std::size_t(y) * w + x] = (pred + diff) & 0xFFFF;
+    };
+    auto finish = [&]() {
+        // Undo the point transform.
+        for (const ScanComponent& sc : s.components) {
+            for (auto& v : f.components[sc.comp_index].raw) v <<= pt;
+        }
+    };
+
+    const bool interleaved = s.components.size() > 1;
+    std::uint32_t mcus = 0, expected_rst = 0;
+    auto after_mcu = [&](bool last, std::uint32_t next_row, std::uint32_t next_col) {
+        ++mcus;
+        if (restart_interval > 0 && mcus % restart_interval == 0 && !last) {
+            br.ConsumeRestart(std::uint8_t(kRST0 + (expected_rst & 7)));
+            ++expected_rst;
+            br.Reset();
+            for (std::size_t i = 0; i < s.components.size(); ++i) {
+                const ComponentInfo& c = f.components[s.components[i].comp_index];
+                reset[i].row = interleaved ? next_row * c.v : next_row;
+                reset[i].col = interleaved ? next_col * c.h : next_col;
+            }
+        }
+    };
+    if (interleaved) {
+        for (std::uint32_t my = 0; my < f.mcu_rows; ++my) {
+            for (std::uint32_t mx = 0; mx < f.mcu_cols; ++mx) {
+                for (const ScanComponent& sc : s.components) {
+                    const ComponentInfo& c = f.components[sc.comp_index];
+                    for (std::uint32_t v = 0; v < c.v; ++v) {
+                        for (std::uint32_t h = 0; h < c.h; ++h) decode_sample(sc, mx * c.h + h, my * c.v + v);
+                    }
+                }
+                const bool last = (my + 1 == f.mcu_rows) && (mx + 1 == f.mcu_cols);
+                const std::uint32_t nx = (mx + 1 == f.mcu_cols) ? 0 : mx + 1;
+                const std::uint32_t ny = (mx + 1 == f.mcu_cols) ? my + 1 : my;
+                after_mcu(last, ny, nx);
+            }
+        }
+    } else {
+        const ScanComponent& sc = s.components[0];
+        const ComponentInfo& c = f.components[sc.comp_index];
+        for (std::uint32_t y = 0; y < c.units_y; ++y) {
+            for (std::uint32_t x = 0; x < c.units_x; ++x) {
+                decode_sample(sc, x, y);
+                const bool last = (y + 1 == c.units_y) && (x + 1 == c.units_x);
+                const std::uint32_t nx = (x + 1 == c.units_x) ? 0 : x + 1;
+                const std::uint32_t ny = (x + 1 == c.units_x) ? y + 1 : y;
+                after_mcu(last, ny, nx);
+            }
+        }
+    }
+    finish();
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Finalize: dequantize + IDCT every block of every component
 // ──────────────────────────────────────────────────────────────────────────
 
 void Finalize(FrameInfo& f, const std::array<QuantTable, 4>& quant) {
+    if (f.lossless) {
+        // Scale the decoded P-bit samples to 8 bits.
+        const std::int64_t maxv = (std::int64_t{1} << f.precision) - 1;
+        for (auto& comp : f.components) {
+            for (std::size_t i = 0; i < comp.raw.size(); ++i) {
+                const std::int64_t v = std::clamp<std::int64_t>(comp.raw[i], 0, maxv);
+                comp.samples[i] = std::uint8_t(maxv == 255 ? v : (v * 255 + maxv / 2) / maxv);
+            }
+        }
+        return;
+    }
     for (auto& comp : f.components) {
         const QuantTable& q = quant[comp.tq];
         if (!q.present) Fail("Finalize: quant table " + std::to_string(int(comp.tq)) + " missing");
-        std::int16_t dq[64];
+        std::int32_t dq[64];
         for (std::uint32_t by = 0; by < comp.blocks_y; ++by) {
             for (std::uint32_t bx = 0; bx < comp.blocks_x; ++bx) {
                 const auto& blk = comp.coefs[by * comp.blocks_x + bx];
                 for (int k = 0; k < 64; ++k) {
-                    dq[k] = std::int16_t(int(blk[k]) * int(q.values[k]));
+                    dq[k] = std::int32_t(blk[k]) * std::int32_t(q.values[k]);
                 }
                 std::uint8_t* out = comp.samples.data()
                                   + std::size_t(by * 8u) * comp.width
                                   + std::size_t(bx * 8u);
-                InverseDCT8x8(dq, out, std::ptrdiff_t(comp.width));
+                InverseDCT8x8(dq, out, std::ptrdiff_t(comp.width), f.precision);
             }
         }
     }
@@ -952,6 +1095,29 @@ std::vector<std::byte> AssembleRGBA(const FrameInfo& f) {
         return rgba;
     }
 
+    // Three components without a colour transform (libjpeg's rule, T.872):
+    // an Adobe marker with transform 0, or no JFIF/Adobe marker and the
+    // component IDs 'R', 'G', 'B'.
+    const bool rgb = !f.jfif && ((f.adobe && f.adobe_transform == 0) ||
+                                 (!f.adobe && f.components[0].id == 'R' && f.components[1].id == 'G' &&
+                                  f.components[2].id == 'B'));
+    if (rgb) {
+        for (std::uint32_t row = 0; row < f.height; ++row) {
+            std::byte* dst = rgba.data() + std::size_t(row) * f.width * 4u;
+            for (std::uint32_t col = 0; col < f.width; ++col) {
+                for (int k = 0; k < 3; ++k) {
+                    const ComponentInfo& c = f.components[std::size_t(k)];
+                    const float v = (c.h == f.max_h && c.v == f.max_v)
+                        ? float(c.samples[std::size_t(row) * c.width + col])
+                        : SampleBilinear(c, float(col), float(row), f.max_h, f.max_v);
+                    dst[col*4 + k] = std::byte(clamp255(v));
+                }
+                dst[col*4 + 3] = std::byte(0xFF);
+            }
+        }
+        return rgba;
+    }
+
     const ComponentInfo& yC  = f.components[0];
     const ComponentInfo& cbC = f.components[1];
     const ComponentInfo& crC = f.components[2];
@@ -1012,18 +1178,16 @@ DecodedImage Decode(std::span<const std::byte> input) {
             case kEOI:
                 eoi_seen = true;
                 break;
-            case kSOF0:
-            case kSOF2: {
+            case kSOF0:    // baseline
+            case kSOF1:    // extended sequential (8- or 12-bit, Huffman)
+            case kSOF2:    // progressive
+            case kSOF3: {  // lossless
                 if (sof_seen) Fail("duplicate SOF");
                 auto seg = ms.ReadSegment();
-                ReadSOF(seg, frame, /*baseline=*/m == kSOF0);
+                ReadSOF(seg, frame, m == kSOF3 ? 2 : m == kSOF2 ? 1 : 0);
                 sof_seen = true;
                 break;
             }
-            case kSOF1:
-                Fail("SOF1 (extended sequential) unsupported");
-            case kSOF3:
-                Fail("SOF3 (lossless) unsupported");
             case kDQT: {
                 auto seg = ms.ReadSegment();
                 ReadDQT(seg, quant);
@@ -1046,7 +1210,9 @@ DecodedImage Decode(std::span<const std::byte> input) {
                 ScanInfo scan;
                 ReadSOS(seg, frame, scan);
                 BitReader br(ms);
-                if (frame.baseline) {
+                if (frame.lossless) {
+                    DecodeLosslessScan(ms, br, frame, scan, dc_tables, restart_interval);
+                } else if (frame.baseline) {
                     DecodeBaselineScan(ms, br, frame, scan, dc_tables, ac_tables,
                                        restart_interval);
                 } else {
@@ -1067,6 +1233,11 @@ DecodedImage Decode(std::span<const std::byte> input) {
                     frame.adobe = true;
                     frame.adobe_transform = seg[11];
                 }
+                break;
+            }
+            case kAPP0: {
+                const auto seg = ms.ReadSegment();
+                if (seg.size() >= 5 && std::memcmp(seg.data(), "JFIF", 5) == 0) frame.jfif = true;
                 break;
             }
             default:

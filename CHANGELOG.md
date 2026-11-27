@@ -31,6 +31,9 @@ may change in any release.
   refinement regions, the REPLACE combination operator, striped pages of unknown height with
   unknown-length generic regions, and streams that carry several pages (the first is decoded).
   These images used to render blank.
+- JPEG (`/DCTDecode`) images in the extended sequential (SOF1, 8- and 12-bit samples) and
+  lossless (SOF3, any predictor, point transform, restart intervals, 2-16-bit samples) processes;
+  12-bit samples also in progressive JPEGs. These images used to render blank.
 
 ### Fixed
 
@@ -40,6 +43,11 @@ may change in any release.
 - JBIG2 generic regions placed away from the page origin, or over existing page content, decode
   correctly: their context pixels came from the page instead of the region, and typical
   prediction used a separate context. Region combination operators other than OR were ignored.
+- Progressive JPEGs whose width or height is not a multiple of the MCU size (for example 4:2:0
+  and 37 pixels wide) decode correctly: their single-component scans were read with the
+  MCU-padded block count, which misaligned the rest of the data.
+- RGB JPEGs without colour transform (an Adobe marker with transform 0, or component IDs R, G, B
+  without JFIF) are no longer converted as if they were YCbCr.
 
 ## [26.11] - 2026-11-27
 
