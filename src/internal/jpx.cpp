@@ -166,31 +166,6 @@ void Fdwt53_1d(std::vector<std::int32_t>& s) {
     s = d;
 }
 
-// Inverse 5/3 DWT, one level, in place (interleaved even/odd) — ISO/IEC
-// 15444-1 Annex F.3.7, step 1 (undo update, even samples) then step 2 (undo
-// predict, odd samples), Table F.4.
-void Idwt53_1d(std::vector<std::int32_t>& s) {
-    const std::size_t n = s.size();
-    if (n < 2) return;
-
-    std::vector<std::int32_t> d = s;
-    // Step 1 (undo update): restore even samples using the (still
-    // high-pass) odd neighbours.
-    for (std::size_t i = 0; i < n; i += 2) {
-        const std::int32_t a = (i == 0) ? s[Reflect(-1, n)] : s[i - 1];
-        const std::int32_t b = (i + 1 < n) ? s[i + 1] : s[Reflect(static_cast<std::int64_t>(i) + 1, n)];
-        d[i] = s[i] - FloorDiv(a + b + 2, 4);
-    }
-    // Step 2 (undo predict): restore odd samples using the now-restored
-    // even neighbours.
-    for (std::size_t i = 1; i < n; i += 2) {
-        const std::int32_t a = d[Reflect(static_cast<std::int64_t>(i) - 1, n)];
-        const std::int32_t b = d[Reflect(static_cast<std::int64_t>(i) + 1, n)];
-        d[i] = s[i] + FloorDiv(a + b, 2);
-    }
-    s = d;
-}
-
 namespace {
 
 // 9/7 lifting coefficients and low/high-pass scaling factor — ISO/IEC
@@ -240,42 +215,55 @@ void Fdwt97_1d(std::vector<double>& s) {
     }
 }
 
-// Inverse 9/7 DWT, one level, in place (interleaved even/odd) — ISO/IEC
-// 15444-1 Annex F.3.7: undo the Table F.4 scaling, then undo the lifting
-// steps delta, gamma, beta, alpha in reverse.
-void Idwt97_1d(std::vector<double>& s) {
+// One-dimensional synthesis 1D_SR — ISO/IEC 15444-1 Annex F.3.6/F.3.7. The
+// signal's first sample has absolute index i0 (parity `i0_odd`); samples at
+// even absolute indices are low-pass, odd ones high-pass. Symmetric extension
+// (Annex F.3.7) reflects about the first and last sample, which preserves
+// absolute-index parity, so `Reflect` on local indices suffices.
+void Idwt53_1d(std::vector<std::int32_t>& s, bool i0_odd) {
     const std::size_t n = s.size();
-    if (n < 2) return;
+    if (n == 0) return;
+    if (n == 1) {
+        // A lone high-pass sample: X(i0) = Y(i0) / 2 (Annex F.3.7).
+        if (i0_odd) s[0] /= 2;
+        return;
+    }
+    auto low = [i0_odd](std::size_t j) { return ((j & 1u) != 0) == i0_odd; };
+    auto at = [n](std::size_t j, int d) { return Reflect(static_cast<std::int64_t>(j) + d, n); };
 
-    // Undo scale: even *= K, odd *= 1/K.
-    for (std::size_t i = 0; i < n; ++i) {
-        s[i] *= (i % 2 == 0) ? kKappa : (1.0 / kKappa);
+    std::vector<std::int32_t> x = s;
+    // Step 1 (undo update): restore the low-pass samples.
+    for (std::size_t j = 0; j < n; ++j) {
+        if (!low(j)) continue;
+        x[j] = s[j] - FloorDiv(s[at(j, -1)] + s[at(j, 1)] + 2, 4);
     }
-    // Undo step delta: even[n] -= delta * (odd[n-1] + odd[n]).
-    for (std::size_t i = 0; i < n; i += 2) {
-        const double a = (i == 0) ? s[Reflect(-1, n)] : s[i - 1];
-        const double b = (i + 1 < n) ? s[i + 1] : s[Reflect(static_cast<std::int64_t>(i) + 1, n)];
-        s[i] -= kDelta * (a + b);
+    // Step 2 (undo predict): restore the high-pass samples.
+    for (std::size_t j = 0; j < n; ++j) {
+        if (low(j)) continue;
+        x[j] = s[j] + FloorDiv(x[at(j, -1)] + x[at(j, 1)], 2);
     }
-    // Undo step gamma: odd[n] -= gamma * (even[n] + even[n+1]).
-    for (std::size_t i = 1; i < n; i += 2) {
-        const double a = s[Reflect(static_cast<std::int64_t>(i) - 1, n)];
-        const double b = s[Reflect(static_cast<std::int64_t>(i) + 1, n)];
-        s[i] -= kGamma * (a + b);
-    }
-    // Undo step beta: even[n] -= beta * (odd[n-1] + odd[n]).
-    for (std::size_t i = 0; i < n; i += 2) {
-        const double a = (i == 0) ? s[Reflect(-1, n)] : s[i - 1];
-        const double b = (i + 1 < n) ? s[i + 1] : s[Reflect(static_cast<std::int64_t>(i) + 1, n)];
-        s[i] -= kBeta * (a + b);
-    }
-    // Undo step alpha: odd[n] -= alpha * (even[n] + even[n+1]).
-    for (std::size_t i = 1; i < n; i += 2) {
-        const double a = s[Reflect(static_cast<std::int64_t>(i) - 1, n)];
-        const double b = s[Reflect(static_cast<std::int64_t>(i) + 1, n)];
-        s[i] -= kAlpha * (a + b);
-    }
+    s = std::move(x);
 }
+
+void Idwt97_1d(std::vector<double>& s, bool i0_odd) {
+    const std::size_t n = s.size();
+    if (n == 0) return;
+    if (n == 1) {
+        if (i0_odd) s[0] /= 2.0;
+        return;
+    }
+    auto low = [i0_odd](std::size_t j) { return ((j & 1u) != 0) == i0_odd; };
+    auto at = [n](std::size_t j, int d) { return Reflect(static_cast<std::int64_t>(j) + d, n); };
+
+    for (std::size_t j = 0; j < n; ++j) s[j] *= low(j) ? kKappa : (1.0 / kKappa);
+    for (std::size_t j = 0; j < n; ++j) if (low(j)) s[j] -= kDelta * (s[at(j, -1)] + s[at(j, 1)]);
+    for (std::size_t j = 0; j < n; ++j) if (!low(j)) s[j] -= kGamma * (s[at(j, -1)] + s[at(j, 1)]);
+    for (std::size_t j = 0; j < n; ++j) if (low(j)) s[j] -= kBeta * (s[at(j, -1)] + s[at(j, 1)]);
+    for (std::size_t j = 0; j < n; ++j) if (!low(j)) s[j] -= kAlpha * (s[at(j, -1)] + s[at(j, 1)]);
+}
+
+void Idwt53_1d(std::vector<std::int32_t>& s) { Idwt53_1d(s, false); }
+void Idwt97_1d(std::vector<double>& s) { Idwt97_1d(s, false); }
 
 namespace {
 
@@ -291,18 +279,12 @@ void TransformStrided(std::vector<T>& plane, std::size_t start, std::size_t coun
     for (std::size_t i = 0; i < count; ++i) plane[start + i * stride] = line[i];
 }
 
-// Two-dimensional inverse (synthesis) transform — ISO/IEC 15444-1 Annex F.3.1
-// (separable rows/columns) combined with the Mallat multiresolution order of
-// Annex F.4: the synthesis is applied from the coarsest level (smallest LL
-// region) outward, doubling the active w*h region each level, and at each
-// level columns are synthesised before rows (the reverse of the forward
-// transform's row-then-column order).
+// Two-dimensional inverse transform over a plane already in checkerboard
+// interleaving, origin (0,0): synthesised from the coarsest level outward,
+// columns before rows at each level (Annex F.3.1/F.4).
 template <typename T, typename Fn>
 void Idwt2dImpl(std::vector<T>& plane, std::uint32_t w, std::uint32_t h, int levels, Fn idwt1d) {
     if (levels < 1) return;
-
-    // Active region sizes at each level, coarsest (level `levels`) down to
-    // the full image (level 0), per the standard dyadic subsampling.
     std::vector<std::uint32_t> widths(levels + 1), heights(levels + 1);
     widths[0] = w;
     heights[0] = h;
@@ -310,99 +292,15 @@ void Idwt2dImpl(std::vector<T>& plane, std::uint32_t w, std::uint32_t h, int lev
         widths[l] = (widths[l - 1] + 1) / 2;
         heights[l] = (heights[l - 1] + 1) / 2;
     }
-
     for (int l = levels; l >= 1; --l) {
         const std::uint32_t cw = widths[l - 1];
         const std::uint32_t ch = heights[l - 1];
-        // Columns first, then rows — the reverse of the forward
-        // transform's row-then-column order (Annex F.3.1).
         if (ch >= 2) {
-            for (std::uint32_t x = 0; x < cw; ++x) {
-                TransformStrided(plane, x, ch, w, idwt1d);
-            }
+            for (std::uint32_t x = 0; x < cw; ++x) TransformStrided(plane, x, ch, w, idwt1d);
         }
         if (cw >= 2) {
             for (std::uint32_t y = 0; y < ch; ++y) {
                 TransformStrided(plane, static_cast<std::size_t>(y) * w, cw, 1, idwt1d);
-            }
-        }
-    }
-}
-
-// Re-arrange the top-left cw x ch region of a row-major w-stride plane from
-// the Mallat quadrant arrangement (LL block of size llw x llh at (0,0); HL at
-// (llw,0); LH at (0,llh); HH at (llw,llh) — Annex F.4) into the checkerboard
-// (even/odd index) interleaving that Idwt53_1d/Idwt97_1d expect (Annex F.3.7:
-// even positions hold the low-pass/LL-derived samples, odd positions the
-// high-pass/detail samples).
-template <typename T>
-void InterleaveMallatRegion(std::vector<T>& plane, std::uint32_t w, std::uint32_t cw, std::uint32_t ch,
-                             std::uint32_t llw, std::uint32_t llh) {
-    std::vector<T> tmp(static_cast<std::size_t>(cw) * ch);
-    for (std::uint32_t y = 0; y < ch; ++y) {
-        for (std::uint32_t x = 0; x < cw; ++x) {
-            const bool left = x < llw;
-            const bool top = y < llh;
-            T v;
-            if (left && top) {
-                v = plane[static_cast<std::size_t>(y) * w + x];                                  // LL
-            } else if (!left && top) {
-                v = plane[static_cast<std::size_t>(y) * w + (llw + (x - llw))];                  // HL
-            } else if (left && !top) {
-                v = plane[static_cast<std::size_t>(llh + (y - llh)) * w + x];                    // LH
-            } else {
-                v = plane[static_cast<std::size_t>(llh + (y - llh)) * w + (llw + (x - llw))];    // HH
-            }
-            const std::uint32_t ox = left ? 2 * x : 2 * (x - llw) + 1;
-            const std::uint32_t oy = top ? 2 * y : 2 * (y - llh) + 1;
-            tmp[static_cast<std::size_t>(oy) * cw + ox] = v;
-        }
-    }
-    for (std::uint32_t y = 0; y < ch; ++y) {
-        for (std::uint32_t x = 0; x < cw; ++x) {
-            plane[static_cast<std::size_t>(y) * w + x] = tmp[static_cast<std::size_t>(y) * cw + x];
-        }
-    }
-}
-
-// Multi-level inverse (synthesis) transform over a plane laid out in the
-// standard Mallat quadrant arrangement (Annex F.4): at each level, from
-// coarsest to finest, the active cw x ch region (whose top-left llw x llh
-// sub-region is the LL band — either the coarsest LL or the previous level's
-// synthesis result — and whose remaining quadrants are that level's HL/LH/HH)
-// is converted to the checkerboard interleaving (Annex F.3.7) and then
-// synthesised in place by the horizontal (row) 1-D pass followed by the
-// vertical (column) 1-D pass. Because the 5/3 lifting is non-linear (floored
-// integer rounding), the two passes do not commute, so the synthesis order
-// must match the analysis convention exactly to round-trip byte-for-byte.
-template <typename T, typename Fn>
-void Idwt2dMallatImpl(std::vector<T>& plane, std::uint32_t w, std::uint32_t h, int levels, Fn idwt1d) {
-    if (levels < 1) return;
-
-    std::vector<std::uint32_t> widths(levels + 1), heights(levels + 1);
-    widths[0] = w;
-    heights[0] = h;
-    for (int l = 1; l <= levels; ++l) {
-        widths[l] = (widths[l - 1] + 1) / 2;
-        heights[l] = (heights[l - 1] + 1) / 2;
-    }
-
-    for (int l = levels; l >= 1; --l) {
-        const std::uint32_t cw = widths[l - 1];
-        const std::uint32_t ch = heights[l - 1];
-        const std::uint32_t llw = widths[l];
-        const std::uint32_t llh = heights[l];
-
-        InterleaveMallatRegion(plane, w, cw, ch, llw, llh);
-
-        if (cw >= 2) {
-            for (std::uint32_t y = 0; y < ch; ++y) {
-                TransformStrided(plane, static_cast<std::size_t>(y) * w, cw, 1, idwt1d);
-            }
-        }
-        if (ch >= 2) {
-            for (std::uint32_t x = 0; x < cw; ++x) {
-                TransformStrided(plane, x, ch, w, idwt1d);
             }
         }
     }
@@ -418,14 +316,6 @@ void Idwt2d_97(std::vector<double>& plane, std::uint32_t w, std::uint32_t h, int
     Idwt2dImpl(plane, w, h, levels, [](std::vector<double>& line) { Idwt97_1d(line); });
 }
 
-void Idwt2dMallat53(std::vector<std::int32_t>& plane, std::uint32_t w, std::uint32_t h, int levels) {
-    Idwt2dMallatImpl(plane, w, h, levels, [](std::vector<std::int32_t>& line) { Idwt53_1d(line); });
-}
-
-void Idwt2dMallat97(std::vector<double>& plane, std::uint32_t w, std::uint32_t h, int levels) {
-    Idwt2dMallatImpl(plane, w, h, levels, [](std::vector<double>& line) { Idwt97_1d(line); });
-}
-
 namespace {
 
 // Marker codes — ISO/IEC 15444-1 Table A.2 (delimiting and fixed-information
@@ -434,19 +324,15 @@ constexpr std::uint16_t kSOC = 0xFF4F;  // Start of codestream (Annex A.4.1)
 constexpr std::uint16_t kSIZ = 0xFF51;  // Image and tile size (Annex A.5.1)
 constexpr std::uint16_t kCOD = 0xFF52;  // Coding style default (Annex A.6.1)
 constexpr std::uint16_t kCOC = 0xFF53;  // Coding style component (Annex A.6.2)
-constexpr std::uint16_t kTLM = 0xFF55;  // Tile-part lengths (Annex A.7.1)
-constexpr std::uint16_t kPLM = 0xFF57;  // Packet length, main header (Annex A.7.2)
-constexpr std::uint16_t kPLT = 0xFF58;  // Packet length, tile-part header (Annex A.7.3)
 constexpr std::uint16_t kQCD = 0xFF5C;  // Quantization default (Annex A.6.4)
 constexpr std::uint16_t kQCC = 0xFF5D;  // Quantization component (Annex A.6.5)
-constexpr std::uint16_t kRGN = 0xFF5E;  // Region of interest (Annex A.6.6)
-constexpr std::uint16_t kPOC = 0xFF5F;  // Progression order change (Annex A.6.3)
+constexpr std::uint16_t kRGN = 0xFF5E;  // Region of interest (Annex A.6.3)
+constexpr std::uint16_t kPOC = 0xFF5F;  // Progression order change (Annex A.6.6)
 constexpr std::uint16_t kPPM = 0xFF60;  // Packed packet headers, main header (Annex A.7.4)
 constexpr std::uint16_t kPPT = 0xFF61;  // Packed packet headers, tile-part header (Annex A.7.5)
 constexpr std::uint16_t kSOT = 0xFF90;  // Start of tile-part (Annex A.4.2)
 constexpr std::uint16_t kSOD = 0xFF93;  // Start of data (Annex A.4.3)
 constexpr std::uint16_t kEOC = 0xFFD9;  // End of codestream (Annex A.4.4)
-constexpr std::uint16_t kCOM = 0xFF64;  // Comment (Annex A.6.7)
 
 // Big-endian fixed-width reads with bounds checking — every multi-byte field
 // in Annex A is big-endian (Annex A.2).
@@ -510,18 +396,16 @@ std::uint16_t ReadMarker(Reader& r) {
     return m;
 }
 
-// SIZ marker — ISO/IEC 15444-1 Annex A.5.1. Populates image geometry,
-// per-component bit depth/signedness, and the tile grid (Xsiz/Ysiz vs.
-// XTsiz/YTsiz) used for the single-tile check.
+// SIZ marker — ISO/IEC 15444-1 Annex A.5.1.
 struct SizInfo {
     std::uint32_t xsiz, ysiz, xosiz, yosiz;
     std::uint32_t xtsiz, ytsiz, xtosiz, ytosiz;
-    std::vector<detail::Component> components;
+    std::vector<Component> components;
 };
 
 SizInfo ParseSiz(Reader seg) {
     SizInfo siz{};
-    seg.U16();  // Rsiz — capabilities, not needed for v1 scope checks.
+    seg.U16();  // Rsiz — capabilities; Part 1 decoding does not depend on it.
     siz.xsiz = seg.U32();
     siz.ysiz = seg.U32();
     siz.xosiz = seg.U32();
@@ -531,235 +415,310 @@ SizInfo ParseSiz(Reader seg) {
     siz.xtosiz = seg.U32();
     siz.ytosiz = seg.U32();
     const std::uint16_t csiz = seg.U16();
-    if (csiz != 1 && csiz != 3 && csiz != 4) {
-        throw std::runtime_error("jpx: unsupported component count (expected 1, 3, or 4)");
+    if (csiz == 0) throw std::runtime_error("jpx: SIZ declares no components");
+    if (siz.xsiz <= siz.xosiz || siz.ysiz <= siz.yosiz) throw std::runtime_error("jpx: empty image area");
+    if (siz.xtsiz == 0 || siz.ytsiz == 0) throw std::runtime_error("jpx: zero tile size");
+    if (siz.xtosiz > siz.xosiz || siz.ytosiz > siz.yosiz ||
+        static_cast<std::uint64_t>(siz.xtosiz) + siz.xtsiz <= siz.xosiz ||
+        static_cast<std::uint64_t>(siz.ytosiz) + siz.ytsiz <= siz.yosiz) {
+        throw std::runtime_error("jpx: invalid tile grid origin");
     }
     siz.components.reserve(csiz);
     for (std::uint16_t c = 0; c < csiz; ++c) {
         const std::uint8_t ssiz = seg.U8();
         const std::uint8_t xrsiz = seg.U8();
         const std::uint8_t yrsiz = seg.U8();
-        if (xrsiz != 1 || yrsiz != 1) {
-            throw std::runtime_error("jpx: unsupported component sub-sampling (SIZ XRsiz/YRsiz != 1)");
-        }
+        if (xrsiz == 0 || yrsiz == 0) throw std::runtime_error("jpx: zero component sub-sampling");
         const int bit_depth = (ssiz & 0x7F) + 1;
-        const bool is_signed = (ssiz & 0x80) != 0;
-        // 1..16 bpc supported: the decode pipeline carries bit_depth through
-        // the DC level-shift and dequant, and the final pack scales the
-        // [0, 2^depth-1] sample down to 8-bit RGBA (field 33342_*_16bit_*).
-        // >16 risks int32 overflow in the level-shift / step-size math.
-        if (bit_depth < 1 || bit_depth > 16) {
-            throw std::runtime_error("jpx: unsupported bit depth (SIZ Ssiz must be 1..16)");
-        }
-        siz.components.push_back(detail::Component{bit_depth, is_signed});
+        // >16 bits risks int32 overflow in the level shift and step sizes.
+        if (bit_depth > 16) throw std::runtime_error("jpx: unsupported bit depth (SIZ Ssiz must be 1..16)");
+        siz.components.push_back(Component{bit_depth, (ssiz & 0x80) != 0, xrsiz, yrsiz});
     }
     return siz;
 }
 
-// SPcod fixed portion (excluding optional precinct sizes) — ISO/IEC
-// 15444-1 Table A.19/A.20, packaged with the SGcod fields that precede it.
-struct CodInfo {
-    std::uint8_t progression;
-    std::uint16_t layers;
-    bool mct;
-    int levels;
-    int cb_w_exp, cb_h_exp;
-    std::uint8_t cbstyle;
-    detail::Wavelet wavelet;
-};
-
-// COD marker — ISO/IEC 15444-1 Annex A.6.1. `seg` covers the marker body
-// (after Lcod). Scod bit 0 (precinct sizes present) is checked but the
-// optional per-level precinct-size bytes are simply not read further (no
-// fields after SPcod are needed for v1; the segment length already bounds
-// the marker so trailing bytes are harmless).
-CodInfo ParseCod(Reader seg) {
-    CodInfo cod{};
-    const std::uint8_t scod = seg.U8();
-    cod.progression = seg.U8();
-    cod.layers = seg.U16();
-    const std::uint8_t mct_flag = seg.U8();
-    cod.mct = (mct_flag & 0x01) != 0;
-
-    cod.levels = seg.U8();
-    cod.cb_w_exp = seg.U8();
-    cod.cb_h_exp = seg.U8();
-    cod.cbstyle = seg.U8();
+// SPcod / SPcoc — Annex A.6.1/A.6.2, Table A.15/A.20.
+CodingStyle ParseSpcod(Reader& seg, bool precincts) {
+    CodingStyle cs;
+    cs.levels = seg.U8();
+    if (cs.levels > 32) throw std::runtime_error("jpx: too many decomposition levels");
+    cs.cb_w_exp = seg.U8() + 2;
+    cs.cb_h_exp = seg.U8() + 2;
+    if (cs.cb_w_exp > 10 || cs.cb_h_exp > 10 || cs.cb_w_exp + cs.cb_h_exp > 12) {
+        throw std::runtime_error("jpx: invalid code-block size");
+    }
+    cs.cbstyle = seg.U8();
+    if (cs.cbstyle & 0xC0) throw std::runtime_error("jpx: HTJ2K (Part 15) code-blocks are unsupported");
     const std::uint8_t transform = seg.U8();
-    cod.wavelet = (transform == 1) ? detail::Wavelet::Reversible53 : detail::Wavelet::Irreversible97;
-
-    (void)scod;  // Precinct-size override (Scod bit 0) is not v1-rejected;
-                 // trailing SPcod bytes (if any) are inside the bounded
-                 // segment and are simply unused.
-    return cod;
+    if (transform > 1) throw std::runtime_error("jpx: Part 2 arbitrary wavelet transforms are unsupported");
+    cs.wavelet = (transform == 1) ? Wavelet::Reversible53 : Wavelet::Irreversible97;
+    cs.ppx.assign(static_cast<std::size_t>(cs.levels) + 1, 15);
+    cs.ppy.assign(static_cast<std::size_t>(cs.levels) + 1, 15);
+    if (precincts) {
+        for (int r = 0; r <= cs.levels; ++r) {
+            const std::uint8_t b = seg.U8();
+            std::uint8_t px = b & 0x0F;
+            std::uint8_t py = b >> 4;
+            // Precinct exponents below 1 are only legal at resolution 0.
+            if (r > 0) {
+                px = std::max<std::uint8_t>(px, 1);
+                py = std::max<std::uint8_t>(py, 1);
+            }
+            cs.ppx[static_cast<std::size_t>(r)] = px;
+            cs.ppy[static_cast<std::size_t>(r)] = py;
+        }
+    }
+    return cs;
 }
 
-// QCD marker — ISO/IEC 15444-1 Annex A.6.4. Returns (style, guard bits,
-// per-subband quant entries). Style 0 (no quantization): one byte per
-// subband, exponent = byte >> 3. Styles 1/2 (derived/expounded): 2 bytes
-// per entry, exponent = value >> 11, mantissa = value & 0x7FF.
-void ParseQcd(Reader seg, int& quant_style, int& guard_bits, std::vector<detail::SubbandQuant>& quant) {
-    const std::uint8_t sqcd = seg.U8();
-    quant_style = sqcd & 0x1F;
-    guard_bits = sqcd >> 5;
-    if (quant_style == 0) {
-        while (!seg.AtEnd()) {
-            const std::uint8_t v = seg.U8();
-            quant.push_back(detail::SubbandQuant{v >> 3, 0});
-        }
+// Sqcd/SPqcd (and the same fields of QCC) — Annex A.6.4/A.6.5. Style 0 (no
+// quantization): one byte per subband, exponent = byte >> 3. Styles 1/2
+// (derived/expounded): 2 bytes per entry, exponent = value >> 11, mantissa =
+// value & 0x7FF.
+QuantStyle ParseQuant(Reader& seg) {
+    QuantStyle q;
+    const std::uint8_t s = seg.U8();
+    q.style = s & 0x1F;
+    q.guard_bits = s >> 5;
+    if (q.style > 2) throw std::runtime_error("jpx: unknown quantization style");
+    if (q.style == 0) {
+        while (!seg.AtEnd()) q.steps.push_back(SubbandQuant{seg.U8() >> 3, 0});
     } else {
         while (seg.Remaining() >= 2) {
             const std::uint16_t v = seg.U16();
-            quant.push_back(detail::SubbandQuant{v >> 11, v & 0x7FF});
+            q.steps.push_back(SubbandQuant{v >> 11, v & 0x7FF});
         }
     }
+    if (q.steps.empty()) throw std::runtime_error("jpx: quantization marker without step sizes");
+    return q;
+}
+
+struct CodSegment {
+    int scod = 0;
+    int progression = 0;
+    int layers = 1;
+    bool mct = false;
+    CodingStyle style;
+};
+
+// The coding-parameter markers seen in one header (the main header or one
+// tile's tile-part headers) — Annex A.6.
+struct HeaderMarkers {
+    std::optional<CodSegment> cod;
+    std::vector<std::optional<CodingStyle>> coc;
+    std::optional<QuantStyle> qcd;
+    std::vector<std::optional<QuantStyle>> qcc;
+    std::vector<std::optional<int>> rgn;
+    std::vector<ProgressionChange> poc;
+
+    explicit HeaderMarkers(std::size_t ncomp) : coc(ncomp), qcc(ncomp), rgn(ncomp) {}
+};
+
+std::size_t ReadComponentIndex(Reader& seg, std::size_t ncomp) {
+    const std::size_t c = (ncomp < 257) ? seg.U8() : seg.U16();
+    if (c >= ncomp) throw std::runtime_error("jpx: marker component index out of range");
+    return c;
+}
+
+// Parse one coding-parameter marker body into `h`. Returns false when the
+// marker is not one of COD/COC/QCD/QCC/RGN/POC.
+bool ParseParamMarker(std::uint16_t marker, Reader seg, std::size_t ncomp, HeaderMarkers& h) {
+    switch (marker) {
+        case kCOD: {
+            CodSegment cod;
+            cod.scod = seg.U8();
+            cod.progression = seg.U8();
+            if (cod.progression > 4) throw std::runtime_error("jpx: unknown progression order");
+            cod.layers = seg.U16();
+            if (cod.layers == 0) throw std::runtime_error("jpx: zero quality layers");
+            cod.mct = (seg.U8() & 0x01) != 0;
+            cod.style = ParseSpcod(seg, (cod.scod & 0x01) != 0);
+            h.cod = std::move(cod);
+            return true;
+        }
+        case kCOC: {
+            const std::size_t c = ReadComponentIndex(seg, ncomp);
+            const std::uint8_t scoc = seg.U8();
+            h.coc[c] = ParseSpcod(seg, (scoc & 0x01) != 0);
+            return true;
+        }
+        case kQCD:
+            h.qcd = ParseQuant(seg);
+            return true;
+        case kQCC: {
+            const std::size_t c = ReadComponentIndex(seg, ncomp);
+            h.qcc[c] = ParseQuant(seg);
+            return true;
+        }
+        case kRGN: {
+            const std::size_t c = ReadComponentIndex(seg, ncomp);
+            const std::uint8_t srgn = seg.U8();
+            if (srgn != 0) throw std::runtime_error("jpx: unknown ROI style");
+            h.rgn[c] = seg.U8();
+            return true;
+        }
+        case kPOC: {
+            const std::size_t entry = (ncomp < 257) ? 7 : 9;
+            while (seg.Remaining() >= entry) {
+                ProgressionChange p{};
+                p.res_start = seg.U8();
+                p.comp_start = (ncomp < 257) ? seg.U8() : seg.U16();
+                p.layer_end = seg.U16();
+                p.res_end = seg.U8();
+                p.comp_end = (ncomp < 257) ? seg.U8() : seg.U16();
+                if (p.comp_end == 0) p.comp_end = (ncomp < 257) ? 256 : 16384;
+                p.order = seg.U8();
+                if (p.order > 4) throw std::runtime_error("jpx: unknown progression order in POC");
+                h.poc.push_back(p);
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+// Resolve the parameters in force for one tile — Annex A.6 precedence:
+// tile-part COC > tile-part COD > main COC > main COD (and the same for
+// QCC/QCD and RGN); tile-part POC replaces the main POC.
+TileParams ResolveParams(const HeaderMarkers& main, const HeaderMarkers& tile, std::size_t ncomp) {
+    const std::optional<CodSegment>& cod = tile.cod ? tile.cod : main.cod;
+    if (!cod) throw std::runtime_error("jpx: missing COD marker");
+    TileParams p;
+    p.progression = cod->progression;
+    p.layers = cod->layers;
+    p.mct = cod->mct;
+    p.sop = (cod->scod & 0x02) != 0;
+    p.eph = (cod->scod & 0x04) != 0;
+    p.coding.resize(ncomp);
+    p.quant.resize(ncomp);
+    p.roi_shift.assign(ncomp, 0);
+    for (std::size_t c = 0; c < ncomp; ++c) {
+        if (tile.coc[c]) p.coding[c] = *tile.coc[c];
+        else if (tile.cod) p.coding[c] = tile.cod->style;
+        else if (main.coc[c]) p.coding[c] = *main.coc[c];
+        else p.coding[c] = main.cod->style;
+
+        if (tile.qcc[c]) p.quant[c] = *tile.qcc[c];
+        else if (tile.qcd) p.quant[c] = *tile.qcd;
+        else if (main.qcc[c]) p.quant[c] = *main.qcc[c];
+        else if (main.qcd) p.quant[c] = *main.qcd;
+        else throw std::runtime_error("jpx: missing QCD marker");
+
+        if (tile.rgn[c]) p.roi_shift[c] = *tile.rgn[c];
+        else if (main.rgn[c]) p.roi_shift[c] = *main.rgn[c];
+    }
+    p.pocs = tile.poc.empty() ? main.poc : tile.poc;
+    return p;
+}
+
+// Concatenate Zppm/Zppt-indexed marker bodies in index order (Annex A.7.4/
+// A.7.5: the index orders the segments, which need not arrive in order).
+std::vector<std::byte> JoinIndexed(std::vector<std::pair<int, std::vector<std::byte>>>& parts) {
+    std::stable_sort(parts.begin(), parts.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<std::byte> out;
+    for (const auto& [z, body] : parts) out.insert(out.end(), body.begin(), body.end());
+    return out;
 }
 
 }  // namespace
 
-// Parse a JPEG 2000 codestream main header plus its single tile-part —
-// ISO/IEC 15444-1 Annex A.
+// Parse a JPEG 2000 codestream: main header plus every tile-part — ISO/IEC
+// 15444-1 Annex A. Tile-parts may interleave tiles; each tile's bodies are
+// concatenated in tile-part order. A codestream truncated inside a tile-part
+// keeps what is there.
 Image ParseCodestream(std::span<const std::byte> cs) {
     Reader r(cs.data(), cs.size());
 
-    // SOC (Annex A.4.1) — first marker, no segment body.
     if (ReadMarker(r) != kSOC) {
         throw std::runtime_error("jpx: codestream does not start with SOC");
     }
 
     std::optional<SizInfo> siz;
-    std::optional<CodInfo> cod;
-    int quant_style = -1, guard_bits = 0;
-    std::vector<SubbandQuant> quant;
-    bool saw_sot = false;
+    std::optional<HeaderMarkers> mainh;
+    std::vector<std::pair<int, std::vector<std::byte>>> ppm_parts;
 
-    while (!saw_sot) {
+    for (;;) {
         if (r.Remaining() < 2) throw std::runtime_error("jpx: truncated main header (missing SOT)");
         const std::uint16_t marker = ReadMarker(r);
+        if (marker == kSOT) break;
+        if (marker == kEOC) throw std::runtime_error("jpx: codestream has no tile-parts");
 
-        if (marker == kSOT) {
-            saw_sot = true;
-            break;
-        }
-
-        // Every other main-header marker carries a 2-byte big-endian
-        // length (Lmarker) that includes the length field itself but not
-        // the marker code (Annex A.2).
+        // Every main-header marker after SOC carries a 2-byte length (Lmarker)
+        // that includes itself but not the marker code (Annex A.2).
         const std::uint16_t lmarker = r.U16();
         if (lmarker < 2) throw std::runtime_error("jpx: invalid marker segment length");
-        const std::size_t body_len = static_cast<std::size_t>(lmarker) - 2;
         const std::size_t body_start = r.pos();
-        const std::size_t body_end = body_start + body_len;
+        const std::size_t body_end = body_start + (static_cast<std::size_t>(lmarker) - 2);
         if (body_end > r.size()) throw std::runtime_error("jpx: marker segment runs past end of codestream");
-        Reader seg(cs.data() + body_start, body_len);
+        Reader seg(cs.data() + body_start, body_end - body_start);
 
-        switch (marker) {
-            case kSIZ:
-                if (siz.has_value()) throw std::runtime_error("jpx: duplicate SIZ marker");
-                siz = ParseSiz(seg);
-                break;
-            case kCOD:
-                if (!siz.has_value()) throw std::runtime_error("jpx: COD before SIZ");
-                cod = ParseCod(seg);
-                break;
-            case kQCD:
-                ParseQcd(seg, quant_style, guard_bits, quant);
-                break;
-            case kRGN:
-                throw std::runtime_error("jpx: region-of-interest (RGN) is unsupported");
-            case kCOC:
-            case kQCC:
-            case kPOC:
-                // Per-component overrides — Annex A.6.2/A.6.5/A.6.3. v1
-                // decodes using the COD/QCD defaults only; step over.
-                break;
-            case kCOM:
-            case kTLM:
-            case kPLM:
-            case kPLT:
-            case kPPM:
-            case kPPT:
-                // Informational / pointer markers — Annex A.6.7, A.7.1-5.
-                // Not needed for v1 decode; length-step over.
-                break;
-            default:
-                throw std::runtime_error("jpx: unknown or unsupported marker in main header");
+        if (marker == kSIZ) {
+            if (siz) throw std::runtime_error("jpx: duplicate SIZ marker");
+            siz = ParseSiz(seg);
+            mainh.emplace(siz->components.size());
+        } else if (!siz) {
+            throw std::runtime_error("jpx: SIZ must be the first main-header marker");
+        } else if (marker == kPPM) {
+            const int z = seg.U8();
+            const auto body = seg.SpanFrom(seg.pos(), seg.size());
+            ppm_parts.emplace_back(z, std::vector<std::byte>(body.begin(), body.end()));
+        } else {
+            // COD/COC/QCD/QCC/RGN/POC set the defaults. TLM, PLM, PLT, CRG,
+            // COM and unknown marker segments carry a length and are
+            // skipped (Annex A.2, A.7, A.9).
+            ParseParamMarker(marker, seg, siz->components.size(), *mainh);
         }
-
         r.SeekTo(body_end);
     }
 
-    if (!siz.has_value()) throw std::runtime_error("jpx: missing SIZ marker");
-    if (!cod.has_value()) throw std::runtime_error("jpx: missing COD marker");
-    if (quant_style < 0) throw std::runtime_error("jpx: missing QCD marker");
-
-    // LRCP (0) and RLCP (1) progressions are supported, with any number of
-    // quality layers — the packet walk accumulates each code-block's coding
-    // passes across layers (Annex B.10/B.12). Other progression orders are
-    // out of scope.
-    if (cod->progression != 0 && cod->progression != 1) {
-        throw std::runtime_error("jpx: unsupported progression order (LRCP/RLCP only)");
-    }
-    // v1 scope: code-block style must be the default (no bypass, reset,
-    // termination, vertically-causal, predictable-termination, or
-    // segmentation-symbol bits set — Annex A.6.1, Table A.19).
-    if (cod->cbstyle != 0) {
-        throw std::runtime_error("jpx: unsupported non-default code-block style");
-    }
+    if (!siz) throw std::runtime_error("jpx: missing SIZ marker");
+    if (!mainh->cod) throw std::runtime_error("jpx: missing COD marker");
+    const SizInfo& sz = *siz;
+    const std::size_t ncomp = sz.components.size();
 
     // Tile grid — ISO/IEC 15444-1 Annex B.3.
-    const SizInfo& sz = *siz;
-    const std::uint32_t image_w = sz.xsiz - sz.xosiz;
-    const std::uint32_t image_h = sz.ysiz - sz.yosiz;
-    const std::uint32_t tiles_x = (sz.xsiz - sz.xtosiz + sz.xtsiz - 1) / sz.xtsiz;
-    const std::uint32_t tiles_y = (sz.ysiz - sz.ytosiz + sz.ytsiz - 1) / sz.ytsiz;
-    const std::uint32_t num_tiles = tiles_x * tiles_y;
+    const std::uint32_t tiles_x = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(sz.xsiz) - sz.xtosiz + sz.xtsiz - 1) / sz.xtsiz);
+    const std::uint32_t tiles_y = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(sz.ysiz) - sz.ytosiz + sz.ytsiz - 1) / sz.ytsiz);
+    const std::uint64_t num_tiles = static_cast<std::uint64_t>(tiles_x) * tiles_y;
+    if (num_tiles == 0 || num_tiles > 65535) throw std::runtime_error("jpx: invalid tile count");
 
     Image image{};
-    image.width = image_w;
-    image.height = image_h;
+    image.width = sz.xsiz - sz.xosiz;
+    image.height = sz.ysiz - sz.yosiz;
     image.x0 = sz.xosiz;
     image.y0 = sz.yosiz;
     image.components = sz.components;
-    image.wavelet = cod->wavelet;
-    image.levels = cod->levels;
-    image.cb_w_exp = cod->cb_w_exp;
-    image.cb_h_exp = cod->cb_h_exp;
-    image.mct = cod->mct;
-    image.layers = cod->layers;
-    image.progression = cod->progression;
-    image.quant_style = quant_style;
-    image.guard_bits = guard_bits;
-    image.quant = std::move(quant);
+    image.wavelet = mainh->cod->style.wavelet;
+    image.levels = mainh->cod->style.levels;
+    image.mct = mainh->cod->mct;
+    image.layers = mainh->cod->layers;
+    image.progression = mainh->cod->progression;
     image.tiles_x = tiles_x;
     image.tiles_y = tiles_y;
-    image.tiles.resize(num_tiles);
-
-    // Per-tile canvas bounds (Annex B.3): tile (col,row) spans
-    // [XTOsiz+col*XTsiz, Xsiz) clipped, mapped to image-origin coordinates.
+    image.tiles.resize(static_cast<std::size_t>(num_tiles));
     for (std::uint32_t t = 0; t < num_tiles; ++t) {
-        const std::uint32_t col = t % tiles_x;
-        const std::uint32_t row = t / tiles_x;
-        const std::uint32_t tx0 = std::max(sz.xtosiz + col * sz.xtsiz, sz.xosiz);
-        const std::uint32_t ty0 = std::max(sz.ytosiz + row * sz.ytsiz, sz.yosiz);
-        const std::uint32_t tx1 = std::min(sz.xtosiz + (col + 1) * sz.xtsiz, sz.xsiz);
-        const std::uint32_t ty1 = std::min(sz.ytosiz + (row + 1) * sz.ytsiz, sz.ysiz);
-        image.tiles[t].x0 = tx0 - sz.xosiz;
-        image.tiles[t].y0 = ty0 - sz.yosiz;
-        image.tiles[t].x1 = tx1 - sz.xosiz;
-        image.tiles[t].y1 = ty1 - sz.yosiz;
+        const std::uint64_t col = t % tiles_x;
+        const std::uint64_t row = t / tiles_x;
+        Tile& tile = image.tiles[t];
+        tile.x0 = static_cast<std::uint32_t>(std::max<std::uint64_t>(sz.xtosiz + col * sz.xtsiz, sz.xosiz));
+        tile.y0 = static_cast<std::uint32_t>(std::max<std::uint64_t>(sz.ytosiz + row * sz.ytsiz, sz.yosiz));
+        tile.x1 = static_cast<std::uint32_t>(std::min<std::uint64_t>(sz.xtosiz + (col + 1) * sz.xtsiz, sz.xsiz));
+        tile.y1 = static_cast<std::uint32_t>(std::min<std::uint64_t>(sz.ytosiz + (row + 1) * sz.ytsiz, sz.ysiz));
     }
 
-    // Tile-part loop — ISO/IEC 15444-1 Annex A.4.2/A.4.3. The main-header loop
-    // above stopped having just consumed the first SOT marker code. Each
-    // iteration parses one tile-part (SOT segment, optional tile-part-header
-    // markers, SOD, body) and appends its post-SOD body to the addressed tile,
-    // then expects the next SOT or the final EOC. Tile-parts may interleave
-    // tiles; concatenation per Isot reassembles each tile's bitstream in
-    // tile-part order.
-    bool at_sot = true;
-    while (at_sot) {
-        const std::size_t sot_start = r.pos() - 2;  // the 0xFF90 just consumed
+    std::vector<HeaderMarkers> tile_markers(static_cast<std::size_t>(num_tiles), HeaderMarkers(ncomp));
+    std::vector<std::vector<std::pair<int, std::vector<std::byte>>>> ppt_parts(static_cast<std::size_t>(num_tiles));
+    std::vector<std::uint16_t> tile_part_order;  // Isot of each tile-part, in codestream order
+
+    // Tile-part loop — Annex A.4.2/A.4.3. The loop above stopped having just
+    // consumed the first SOT marker code.
+    for (;;) {
+        const std::size_t sot_start = r.pos() - 2;
+        if (r.Remaining() < 10) break;  // truncated SOT
         const std::uint16_t lsot = r.U16();
         if (lsot != 10) throw std::runtime_error("jpx: unexpected SOT segment length");
         const std::uint16_t isot = r.U16();
@@ -767,56 +726,82 @@ Image ParseCodestream(std::span<const std::byte> cs) {
         r.U8();  // TPsot — tile-part index (order is implicit in concatenation)
         r.U8();  // TNsot — number of tile-parts
         if (isot >= num_tiles) throw std::runtime_error("jpx: SOT tile index out of range");
+        tile_part_order.push_back(isot);
 
-        // Tile-part header markers up to SOD. Per-tile coding/quant overrides
-        // are out of scope; informational markers are stepped over.
+        bool truncated = false;
         for (;;) {
-            if (r.Remaining() < 2) throw std::runtime_error("jpx: truncated tile-part header");
+            if (r.Remaining() < 2) { truncated = true; break; }
             const std::uint16_t m = ReadMarker(r);
             if (m == kSOD) break;
+            if (r.Remaining() < 2) { truncated = true; break; }
             const std::uint16_t lm = r.U16();
             if (lm < 2) throw std::runtime_error("jpx: invalid tile-part marker length");
             const std::size_t mend = r.pos() + (static_cast<std::size_t>(lm) - 2);
-            switch (m) {
-                case kCOD: case kCOC: case kQCD: case kQCC: case kRGN: case kPOC:
-                    throw std::runtime_error("jpx: per-tile-header coding/quant overrides unsupported");
-                case kCOM: case kPLT: case kPPT:
-                    break;  // informational — step over
-                default:
-                    throw std::runtime_error("jpx: unexpected marker in tile-part header");
+            if (mend > r.size()) { truncated = true; break; }
+            Reader seg(cs.data() + r.pos(), mend - r.pos());
+            if (m == kPPT) {
+                const int z = seg.U8();
+                const auto body = seg.SpanFrom(seg.pos(), seg.size());
+                ppt_parts[isot].emplace_back(z, std::vector<std::byte>(body.begin(), body.end()));
+            } else {
+                // COD/COC/QCD/QCC/RGN/POC override the main header for this
+                // tile; PLT and COM are informational.
+                ParseParamMarker(m, seg, ncomp, tile_markers[isot]);
             }
             r.SeekTo(mend);
         }
+        if (truncated) break;
 
         const std::size_t data_start = r.pos();
         std::size_t tp_end;
         if (psot != 0) {
-            tp_end = sot_start + psot;
-            if (tp_end > r.size()) throw std::runtime_error("jpx: tile-part Psot runs past end");
+            tp_end = std::min<std::size_t>(sot_start + psot, r.size());
         } else {
-            // Psot == 0 is permitted only for the last tile-part: data runs to EOC.
-            std::size_t e = data_start;
-            while (e + 1 < r.size() && !(static_cast<std::uint8_t>(cs[e]) == 0xFF &&
-                                         static_cast<std::uint8_t>(cs[e + 1]) == 0xD9)) {
-                ++e;
+            // Psot == 0: the last tile-part, whose data runs to EOC.
+            tp_end = r.size();
+            if (tp_end >= data_start + 2 && static_cast<std::uint8_t>(cs[tp_end - 2]) == 0xFF &&
+                static_cast<std::uint8_t>(cs[tp_end - 1]) == 0xD9) {
+                tp_end -= 2;
             }
-            tp_end = e;
         }
+        if (tp_end < data_start) tp_end = data_start;
 
         std::vector<std::byte>& dst = image.tiles[isot].data;
         dst.insert(dst.end(), cs.begin() + static_cast<std::ptrdiff_t>(data_start),
                    cs.begin() + static_cast<std::ptrdiff_t>(tp_end));
 
         r.SeekTo(tp_end);
-        if (r.Remaining() < 2) { at_sot = false; break; }
-        const std::uint16_t nm = ReadMarker(r);
+        if (r.Remaining() < 2) break;
+        const std::uint16_t nm = r.U16();
         if (nm == kSOT) continue;
-        if (nm == kEOC) break;
-        throw std::runtime_error("jpx: expected SOT or EOC after tile-part");
+        break;  // EOC, or trailing garbage after the last tile-part
     }
 
-    for (const Tile& tile : image.tiles) {
-        if (tile.data.empty()) throw std::runtime_error("jpx: tile with no tile-part data");
+    // Packed packet headers. PPM (Annex A.7.4) holds, for every tile-part in
+    // codestream order, a 4-byte length Nppm followed by that many header
+    // bytes; PPT (Annex A.7.5) holds one tile's headers directly.
+    if (!ppm_parts.empty()) {
+        const std::vector<std::byte> ppm = JoinIndexed(ppm_parts);
+        std::size_t pos = 0;
+        for (const std::uint16_t isot : tile_part_order) {
+            if (pos + 4 > ppm.size()) break;
+            std::uint32_t n = 0;
+            for (int i = 0; i < 4; ++i) n = (n << 8) | static_cast<std::uint8_t>(ppm[pos + static_cast<std::size_t>(i)]);
+            pos += 4;
+            const std::size_t end = std::min<std::size_t>(pos + n, ppm.size());
+            Tile& tile = image.tiles[isot];
+            tile.packed_headers = true;
+            tile.headers.insert(tile.headers.end(), ppm.begin() + static_cast<std::ptrdiff_t>(pos),
+                                ppm.begin() + static_cast<std::ptrdiff_t>(end));
+            pos = end;
+        }
+    }
+    for (std::size_t t = 0; t < image.tiles.size(); ++t) {
+        if (!ppt_parts[t].empty()) {
+            image.tiles[t].packed_headers = true;
+            image.tiles[t].headers = JoinIndexed(ppt_parts[t]);
+        }
+        image.tiles[t].params = ResolveParams(*mainh, tile_markers[t], ncomp);
     }
     return image;
 }
@@ -828,8 +813,7 @@ namespace {
 // LBox == 0.
 struct BoxHeader {
     std::uint32_t type;
-    std::size_t header_len;  // bytes consumed by LBox/TBox[/XLBox] (informational)
-    std::size_t content_len; // bytes of box content following the header
+    std::size_t content_len;
 };
 
 BoxHeader ReadBoxHeader(Reader& r) {
@@ -838,13 +822,11 @@ BoxHeader ReadBoxHeader(Reader& r) {
     if (lbox == 1) {
         const std::uint64_t xlbox = (static_cast<std::uint64_t>(r.U32()) << 32) | r.U32();
         if (xlbox < 16) throw std::runtime_error("jpx: invalid JP2 box XLBox length");
-        return BoxHeader{tbox, 16, static_cast<std::size_t>(xlbox - 16)};
+        return BoxHeader{tbox, static_cast<std::size_t>(xlbox - 16)};
     }
-    if (lbox == 0) {
-        return BoxHeader{tbox, 8, r.Remaining()};
-    }
+    if (lbox == 0) return BoxHeader{tbox, r.Remaining()};
     if (lbox < 8) throw std::runtime_error("jpx: invalid JP2 box LBox length");
-    return BoxHeader{tbox, 8, static_cast<std::size_t>(lbox - 8)};
+    return BoxHeader{tbox, static_cast<std::size_t>(lbox - 8)};
 }
 
 constexpr std::uint32_t FourCc(char a, char b, char c, char d) {
@@ -854,53 +836,93 @@ constexpr std::uint32_t FourCc(char a, char b, char c, char d) {
            static_cast<std::uint32_t>(static_cast<std::uint8_t>(d));
 }
 
-constexpr std::uint32_t kBoxSignature = FourCc('j', 'P', ' ', ' ');  // 0x6A502020
+constexpr std::uint32_t kBoxSignature = FourCc('j', 'P', ' ', ' ');
 constexpr std::uint32_t kBoxJp2Header = FourCc('j', 'p', '2', 'h');
 constexpr std::uint32_t kBoxColr = FourCc('c', 'o', 'l', 'r');
 constexpr std::uint32_t kBoxPclr = FourCc('p', 'c', 'l', 'r');
 constexpr std::uint32_t kBoxCmap = FourCc('c', 'm', 'a', 'p');
+constexpr std::uint32_t kBoxCdef = FourCc('c', 'd', 'e', 'f');
 constexpr std::uint32_t kBoxCodestream = FourCc('j', 'p', '2', 'c');
 
-// Inspect a `jp2h` (JP2 header) superbox's sub-boxes for v1-unsupported
-// colour handling — ISO/IEC 15444-1 Annex I.5.3 (`pclr`/`cmap`, palettized
-// colour) and the `colr` sub-box (METH == 2 is a restricted ICC profile).
-// When `out_enum_cs` is non-null and an enumerated colour space (METH == 1)
-// is present, its EnumCS value (Annex I.5.3.3, Table I.10 / 15444-2:
-// 12 = CMYK, 16 = sRGB, 17 = greyscale, 18 = sYCC) is written there.
-void CheckJp2HeaderBox(std::span<const std::byte> content, int* out_enum_cs) {
+// Colour space of an embedded ICC profile, from its header's data-colour-
+// space signature (ICC.1, bytes 16..19): 1 gray, 3 RGB, 4 CMYK, -1 other.
+int IccSpace(Reader colr) {
+    if (colr.Remaining() < 20) return -1;
+    colr.Skip(16);
+    const std::uint32_t sig = colr.U32();
+    if (sig == FourCc('G', 'R', 'A', 'Y')) return 1;
+    if (sig == FourCc('R', 'G', 'B', ' ')) return 3;
+    if (sig == FourCc('C', 'M', 'Y', 'K')) return 4;
+    return -1;
+}
+
+// The `jp2h` superbox's colour sub-boxes — Annex I.5.3: `colr` (I.5.3.3),
+// `pclr` (I.5.3.4), `cmap` (I.5.3.5), `cdef` (I.5.3.6). Only the first `colr`
+// is used (later ones are alternatives, Annex I.5.3.3).
+void ParseJp2Header(std::span<const std::byte> content, Jp2Info& info) {
     Reader r(content.data(), content.size());
+    bool have_colr = false;
     while (r.Remaining() >= 8) {
         const BoxHeader sub = ReadBoxHeader(r);
-        const std::size_t sub_start = r.pos();
-        const std::size_t sub_end = sub_start + sub.content_len;
-        if (sub_end > r.size()) throw std::runtime_error("jpx: JP2 sub-box runs past jp2h end");
+        const std::size_t start = r.pos();
+        const std::size_t end = start + sub.content_len;
+        if (end > r.size()) throw std::runtime_error("jpx: JP2 sub-box runs past jp2h end");
+        Reader b(content.data() + start, sub.content_len);
 
-        if (sub.type == kBoxPclr || sub.type == kBoxCmap) {
-            throw std::runtime_error("jpx: palettized JP2 (pclr/cmap) is unsupported");
-        }
-        if (sub.type == kBoxColr) {
-            Reader colr(content.data() + sub_start, sub.content_len);
-            const std::uint8_t meth = colr.U8();
-            if (meth == 2) {
-                throw std::runtime_error("jpx: restricted ICC colour (colr METH=2) is unsupported");
+        if (sub.type == kBoxColr && !have_colr && b.Remaining() >= 3) {
+            have_colr = true;
+            const std::uint8_t meth = b.U8();
+            b.U8();  // PREC
+            b.U8();  // APPROX
+            if (meth == 1 && b.Remaining() >= 4) {
+                info.enum_cs = static_cast<int>(b.U32());
+            } else if (meth == 2 || meth == 3) {
+                info.icc_space = IccSpace(b);
             }
-            // METH==1: PREC(1) + APPROX(1) + EnumCS(4, big-endian).
-            if (meth == 1 && colr.Remaining() >= 6) {
-                colr.U8();  // PREC (precedence) — unused
-                colr.U8();  // APPROX (approximation) — unused
-                const std::uint32_t enum_cs = colr.U32();
-                if (out_enum_cs) *out_enum_cs = static_cast<int>(enum_cs);
+        } else if (sub.type == kBoxPclr && b.Remaining() >= 3) {
+            const std::uint16_t ne = b.U16();
+            const std::uint8_t npc = b.U8();
+            info.palette.resize(npc);
+            for (auto& col : info.palette) {
+                const std::uint8_t bi = b.U8();
+                col.bit_depth = (bi & 0x7F) + 1;
+                col.is_signed = (bi & 0x80) != 0;
+                col.values.reserve(ne);
+            }
+            for (std::uint16_t e = 0; e < ne; ++e) {
+                for (auto& col : info.palette) {
+                    const int bytes = (col.bit_depth + 7) / 8;
+                    std::int32_t v = 0;
+                    for (int k = 0; k < bytes; ++k) v = (v << 8) | b.U8();
+                    col.values.push_back(v);
+                }
+            }
+        } else if (sub.type == kBoxCmap) {
+            while (b.Remaining() >= 4) {
+                Jp2Info::ChannelMap m{};
+                m.component = b.U16();
+                m.use_palette = b.U8() == 1;
+                m.palette_column = b.U8();
+                info.channel_map.push_back(m);
+            }
+        } else if (sub.type == kBoxCdef && b.Remaining() >= 2) {
+            const std::uint16_t n = b.U16();
+            for (std::uint16_t i = 0; i < n && b.Remaining() >= 6; ++i) {
+                Jp2Info::ChannelDef d{};
+                d.channel = b.U16();
+                d.type = b.U16();
+                d.assoc = b.U16();
+                info.channel_defs.push_back(d);
             }
         }
-        r.SeekTo(sub_end);
+        r.SeekTo(end);
     }
 }
 
 }  // namespace
 
-// Locate the contiguous-codestream box (`jp2c`) inside a JP2 file —
-// ISO/IEC 15444-1 Annex I.
-std::span<const std::byte> Jp2FindCodestream(std::span<const std::byte> jp2, int* out_enum_cs) {
+// Walk a JP2 file's top-level boxes — ISO/IEC 15444-1 Annex I.
+Jp2Info Jp2Parse(std::span<const std::byte> jp2) {
     Reader r(jp2.data(), jp2.size());
 
     // Signature box (Annex I.5.1, Table I.2): LBox=0x0000000C, TBox='jP  ',
@@ -910,41 +932,43 @@ std::span<const std::byte> Jp2FindCodestream(std::span<const std::byte> jp2, int
     if (sig.type != kBoxSignature || sig.content_len != 4) {
         throw std::runtime_error("jpx: missing or malformed JP2 signature box");
     }
-    const std::uint32_t sig_content = r.U32();
-    if (sig_content != 0x0D0A870A) {
-        throw std::runtime_error("jpx: invalid JP2 signature box content");
-    }
+    if (r.U32() != 0x0D0A870A) throw std::runtime_error("jpx: invalid JP2 signature box content");
 
-    // Walk the remaining top-level boxes (Annex I.4) looking for `jp2h`
-    // (validated for v1-unsupported colour handling) and `jp2c` (the
-    // codestream payload).
-    std::optional<std::span<const std::byte>> codestream;
+    Jp2Info info;
+    bool found = false;
     while (r.Remaining() >= 8) {
         const BoxHeader box = ReadBoxHeader(r);
         const std::size_t start = r.pos();
-        const std::size_t end = start + box.content_len;
-        if (end > r.size()) throw std::runtime_error("jpx: JP2 box runs past end of file");
-
+        // A codestream box cut short (a truncated file) still decodes as far
+        // as its data goes.
+        const std::size_t end = std::min(start + box.content_len, r.size());
         if (box.type == kBoxJp2Header) {
-            CheckJp2HeaderBox(r.SpanFrom(start, end), out_enum_cs);
-        } else if (box.type == kBoxCodestream) {
-            codestream = r.SpanFrom(start, end);
+            ParseJp2Header(r.SpanFrom(start, end), info);
+        } else if (box.type == kBoxCodestream && !found) {
+            info.codestream = r.SpanFrom(start, end);
+            found = true;
         }
-
         r.SeekTo(end);
     }
+    if (!found) throw std::runtime_error("jpx: no jp2c (codestream) box found");
+    return info;
+}
 
-    if (!codestream.has_value()) throw std::runtime_error("jpx: no jp2c (codestream) box found");
-    return *codestream;
+std::span<const std::byte> Jp2FindCodestream(std::span<const std::byte> jp2, int* out_enum_cs) {
+    const Jp2Info info = Jp2Parse(jp2);
+    if (out_enum_cs && info.enum_cs >= 0) *out_enum_cs = info.enum_cs;
+    return info.codestream;
 }
 
 namespace {
 
+// Thrown when packet data runs out; the tile decodes what it has so far.
+struct PacketDataExhausted {};
+
 // Packet-header bit reader with bit-stuffing — ISO/IEC 15444-1 Annex B.10.1.
-// Bits are read MSB-first. After any 0xFF byte is consumed, the following
-// byte contributes only its low 7 bits (its MSB is a stuff bit inserted by
-// the encoder so that no 0xFFxx sequence in a packet header is mistaken for
-// a marker).
+// Bits are read MSB-first. After a 0xFF byte the following byte contributes
+// only its low 7 bits (its MSB is a stuff bit, so no 0xFFxx sequence in a
+// packet header looks like a marker).
 class PacketBitReader {
 public:
     PacketBitReader(const std::uint8_t* p, std::size_t len) : p_(p), len_(len) {}
@@ -961,19 +985,21 @@ public:
         return v;
     }
 
-    // Advance to the next byte boundary. Per Annex B.10.1, if the byte most
-    // recently consumed was 0xFF, the reader is already positioned with at
-    // most 7 valid bits in `cur_`; discarding any remainder is sufficient —
-    // the stuff-bit accounting is handled transparently by Load().
-    void Align() { bits_left_ = 0; }
+    // Finish the header at a byte boundary. A header never ends on 0xFF: the
+    // byte carrying the stuff bit that follows it belongs to the header too
+    // (Annex B.10.1).
+    void Align() {
+        if (last_ == 0xFF) Load();
+        bits_left_ = 0;
+    }
 
-    // Number of bytes consumed from the underlying buffer so far (i.e. the
-    // byte offset immediately following the last loaded byte). After
-    // Align(), this is the offset of the packet body.
+    // Bytes consumed so far; after Align() the offset of what follows.
     std::size_t BytePos() const { return pos_; }
 
 private:
     void Load() {
+        // Reading well past the end means the packet is cut off.
+        if (pos_ > len_ + 8) throw PacketDataExhausted{};
         const std::uint8_t b = (pos_ < len_) ? p_[pos_] : 0xFF;
         ++pos_;
         if (last_ == 0xFF) {
@@ -999,10 +1025,7 @@ private:
 // one below, down to a 1*1 root); a leaf's value is decoded by walking
 // root->leaf, each node carrying a running lower bound. Node state is retained
 // between calls so successive queries (rising thresholds for the same leaf, or
-// later quality layers) resume rather than restart. Algorithm and node
-// semantics mirror OpenJPEG's opj_tgt_decode (value initialised "infinite",
-// fixed to the bound on a 1-bit). A 1*1 tree behaves exactly like a single
-// inclusion/zero-bit-plane node (the prior single-code-block-per-subband case).
+// later quality layers) resume rather than restart.
 class TagTree {
 public:
     TagTree(int w, int h) {
@@ -1040,7 +1063,9 @@ public:
     // the threshold until the value is pinned down.
     int DecodeValue(PacketBitReader& r, int lx, int ly) {
         int t = 0;
-        while (!Decode(r, lx, ly, t + 1)) ++t;
+        while (!Decode(r, lx, ly, t + 1)) {
+            if (++t > 74) throw PacketDataExhausted{};  // no real image has that many bit-planes
+        }
         return t;
     }
 
@@ -1064,8 +1089,8 @@ int DecodeNumPasses(PacketBitReader& r) {
     return 37 + static_cast<int>(r.ReadBits(7));
 }
 
-// floor(log2(n)) for n >= 1 — used for the code-block segment-length field
-// width (Annex B.10.7).
+// floor(log2(n)) for n >= 1 — the code-block segment-length field width
+// (Annex B.10.7).
 int FloorLog2(int n) {
     int b = 0;
     while (n > 1) {
@@ -1079,160 +1104,401 @@ int FloorLog2(int n) {
 
 // Test-only helper: fully decode a `w`x`h`-leaf hierarchical tag tree (Annex
 // B.10.2) from a packed, MSB-first, bit-stuffed bitstream, returning each
-// leaf's resolved value in row-major (by-major) order. Lets the unit tests
-// exercise the tag tree without a full packet.
+// leaf's resolved value in row-major order.
 std::vector<int> TagTreeDecodeAll(std::span<const std::uint8_t> bits, int w, int h) {
     PacketBitReader r(bits.data(), bits.size());
     TagTree tree(w, h);
     std::vector<int> out;
     out.reserve(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
     for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            out.push_back(tree.DecodeValue(r, x, y));
-        }
+        for (int x = 0; x < w; ++x) out.push_back(tree.DecodeValue(r, x, y));
     }
     return out;
 }
 
-// One code-block's tier-2 packet metadata, sufficient to locate and decode
-// its tier-1 (EBCOT) bitstream — ISO/IEC 15444-1 Annex B.10.
-struct CodeBlockInfo {
+namespace {
+
+// Ceiling / floor division for the geometry formulas of Annex B (operands
+// may be negative in the subband formula, Eq B-15).
+std::int64_t CeilDiv64(std::int64_t num, std::int64_t den) {
+    std::int64_t q = num / den;
+    if ((num % den != 0) && ((num < 0) == (den < 0))) ++q;
+    return q;
+}
+std::int64_t FloorDiv64(std::int64_t num, std::int64_t den) {
+    std::int64_t q = num / den;
+    if ((num % den != 0) && ((num < 0) != (den < 0))) --q;
+    return q;
+}
+
+// One codeword segment of a code-block — Annex D.4.1 and B.10.7.2: the run
+// of coding passes between two terminations of the arithmetic coder (or of
+// the raw bit packing in bypass mode).
+struct Segment {
+    std::vector<std::uint8_t> data;
+    int passes = 0;
+    int max_passes = 0;
+};
+
+struct CodeBlock {
+    std::int64_t x0, y0, x1, y1;   // subband coordinates
     bool included = false;
-    const std::uint8_t* data = nullptr;
-    std::size_t length = 0;
-    int num_passes = 0;
-    int num_zero_bitplanes = 0;
-    int width = 0;
-    int height = 0;
-    int orient = 0;  // 0=LL,1=HL,2=LH,3=HH
+    int zero_bitplanes = 0;
+    int lblock = 3;
+    std::vector<Segment> segs;
 };
 
-// One subband's geometry within a resolution level, used to drive the
-// per-subband/per-code-block loop in ParsePacket — ISO/IEC 15444-1 Annex B.10.
-struct SubbandLayout {
-    int width;
-    int height;
-    int cb_w;
-    int cb_h;
-    int orient;
+// The code-blocks of one subband that fall in one precinct, with that
+// precinct's inclusion and zero-bit-plane tag trees (Annex B.6, B.10.2).
+struct PrecinctBand {
+    int nbx = 0, nby = 0;
+    std::vector<CodeBlock> blocks;   // row-major nbx * nby
+    std::optional<TagTree> incl, zbp;
 };
 
-// Parse one LRCP, single-layer, single-precinct-per-subband packet for a
-// resolution level — ISO/IEC 15444-1 Annex B.10. `subbands` describes each
-// subband's code-block grid (one entry per subband at this resolution: just
-// the LL band at resolution 0, or HL/LH/HH at resolution >= 1). Returns the
-// per-code-block metadata (in subband, then code-block, order) and advances
-// nothing in `tile`; the caller slices the packet body using the returned
-// `PacketBitReader::BytePos()`-derived offset.
-std::vector<CodeBlockInfo> ParsePacket(const std::uint8_t* tile, std::size_t tile_len,
-                                        const std::vector<SubbandLayout>& subbands,
-                                        std::size_t& body_offset) {
-    PacketBitReader r(tile, tile_len);
+struct Band {
+    int orient = 0;                  // 0 LL, 1 HL, 2 LH, 3 HH
+    std::int64_t x0, y0, x1, y1;     // Eq B-15
+};
 
-    std::vector<CodeBlockInfo> blocks;
+struct Resolution {
+    std::int64_t x0, y0, x1, y1;     // Eq B-14
+    int ppx = 15, ppy = 15;
+    int pw = 0, ph = 0;              // precincts across / down
+    int cbw = 6, cbh = 6;            // effective code-block exponents (B.7)
+    std::vector<Band> bands;
+    std::vector<std::vector<PrecinctBand>> precincts;  // [precinct][band]
+};
 
-    const int present = r.ReadBit();
-    if (present == 0) {
-        r.Align();
-        body_offset = r.BytePos();
-        return blocks;
-    }
+struct TileComponent {
+    std::int64_t x0, y0, x1, y1;     // Eq B-12
+    std::vector<Resolution> res;
+};
 
-    // Per-subband inclusion / zero-bit-plane tag trees (one leaf each, since
-    // this task covers a single code-block per subband).
-    for (const SubbandLayout& sb : subbands) {
-        const int nbx = (sb.width + sb.cb_w - 1) / sb.cb_w;
-        const int nby = (sb.height + sb.cb_h - 1) / sb.cb_h;
+// Set up the resolution / subband / precinct / code-block structure of one
+// tile-component — ISO/IEC 15444-1 Annex B.5-B.7.
+TileComponent BuildTileComponent(const Tile& tile, const Component& comp, const CodingStyle& cs) {
+    TileComponent tc;
+    tc.x0 = CeilDiv64(tile.x0, comp.dx);
+    tc.y0 = CeilDiv64(tile.y0, comp.dy);
+    tc.x1 = CeilDiv64(tile.x1, comp.dx);
+    tc.y1 = CeilDiv64(tile.y1, comp.dy);
+    const int nl = cs.levels;
+    tc.res.resize(static_cast<std::size_t>(nl) + 1);
+    for (int r = 0; r <= nl; ++r) {
+        Resolution& R = tc.res[static_cast<std::size_t>(r)];
+        const int n = nl - r;
+        R.x0 = CeilDiv64(tc.x0, std::int64_t{1} << n);
+        R.y0 = CeilDiv64(tc.y0, std::int64_t{1} << n);
+        R.x1 = CeilDiv64(tc.x1, std::int64_t{1} << n);
+        R.y1 = CeilDiv64(tc.y1, std::int64_t{1} << n);
+        R.ppx = cs.ppx[static_cast<std::size_t>(r)];
+        R.ppy = cs.ppy[static_cast<std::size_t>(r)];
+        R.pw = (R.x1 > R.x0) ? static_cast<int>(CeilDiv64(R.x1, std::int64_t{1} << R.ppx) -
+                                                FloorDiv64(R.x0, std::int64_t{1} << R.ppx)) : 0;
+        R.ph = (R.y1 > R.y0) ? static_cast<int>(CeilDiv64(R.y1, std::int64_t{1} << R.ppy) -
+                                                FloorDiv64(R.y0, std::int64_t{1} << R.ppy)) : 0;
+        // Code-blocks never straddle a precinct boundary (Annex B.7).
+        R.cbw = std::min(cs.cb_w_exp, r == 0 ? R.ppx : R.ppx - 1);
+        R.cbh = std::min(cs.cb_h_exp, r == 0 ? R.ppy : R.ppy - 1);
 
-        // One inclusion and one zero-bit-plane tag tree per subband (single
-        // precinct), shared across the subband's code-blocks — Annex B.10.2.
-        TagTree incl_tree(nbx, nby);
-        TagTree zbp_tree(nbx, nby);
+        auto make_band = [&](int orient, int xob, int yob) {
+            const int nb = (r == 0) ? nl : nl - r + 1;
+            Band b;
+            b.orient = orient;
+            if (nb == 0) {
+                b.x0 = tc.x0; b.y0 = tc.y0; b.x1 = tc.x1; b.y1 = tc.y1;
+            } else {
+                const std::int64_t half = std::int64_t{1} << (nb - 1);
+                const std::int64_t full = std::int64_t{1} << nb;
+                b.x0 = CeilDiv64(tc.x0 - half * xob, full);
+                b.y0 = CeilDiv64(tc.y0 - half * yob, full);
+                b.x1 = CeilDiv64(tc.x1 - half * xob, full);
+                b.y1 = CeilDiv64(tc.y1 - half * yob, full);
+            }
+            R.bands.push_back(b);
+        };
+        if (r == 0) {
+            make_band(0, 0, 0);
+        } else {
+            make_band(1, 1, 0);
+            make_band(2, 0, 1);
+            make_band(3, 1, 1);
+        }
 
-        for (int by = 0; by < nby; ++by) {
-            for (int bx = 0; bx < nbx; ++bx) {
-                const int cb_w = std::min(sb.cb_w, sb.width - bx * sb.cb_w);
-                const int cb_h = std::min(sb.cb_h, sb.height - by * sb.cb_h);
-
-                CodeBlockInfo info;
-                info.width = cb_w;
-                info.height = cb_h;
-                info.orient = sb.orient;
-
-                // Inclusion at quality layer 0 -> threshold 1 (Annex B.10.4).
-                if (incl_tree.Decode(r, bx, by, 1)) {
-                    info.included = true;
-                    info.num_zero_bitplanes = zbp_tree.DecodeValue(r, bx, by);
-                    info.num_passes = DecodeNumPasses(r);
-
-                    int lblock = 3;
-                    while (r.ReadBit() == 1) ++lblock;
-
-                    const int nbits = lblock + FloorLog2(info.num_passes);
-                    info.length = r.ReadBits(nbits);
+        const std::size_t nprec = static_cast<std::size_t>(R.pw) * static_cast<std::size_t>(R.ph);
+        if (nprec > (std::size_t{1} << 24)) throw std::runtime_error("jpx: too many precincts");
+        R.precincts.resize(nprec);
+        const std::int64_t prc_x_base = FloorDiv64(R.x0, std::int64_t{1} << R.ppx);
+        const std::int64_t prc_y_base = FloorDiv64(R.y0, std::int64_t{1} << R.ppy);
+        for (std::size_t k = 0; k < nprec; ++k) {
+            const std::int64_t i = static_cast<std::int64_t>(k % static_cast<std::size_t>(R.pw));
+            const std::int64_t j = static_cast<std::int64_t>(k / static_cast<std::size_t>(R.pw));
+            // Precinct in resolution coordinates, then in subband coordinates
+            // (halved for the detail subbands of r > 0).
+            std::int64_t px0 = (prc_x_base + i) << R.ppx;
+            std::int64_t py0 = (prc_y_base + j) << R.ppy;
+            std::int64_t px1 = px0 + (std::int64_t{1} << R.ppx);
+            std::int64_t py1 = py0 + (std::int64_t{1} << R.ppy);
+            if (r > 0) { px0 >>= 1; py0 >>= 1; px1 >>= 1; py1 >>= 1; }
+            for (const Band& b : R.bands) {
+                PrecinctBand pb;
+                const std::int64_t bx0 = std::max(px0, b.x0), by0 = std::max(py0, b.y0);
+                const std::int64_t bx1 = std::min(px1, b.x1), by1 = std::min(py1, b.y1);
+                if (bx0 < bx1 && by0 < by1) {
+                    const std::int64_t cbx0 = FloorDiv64(bx0, std::int64_t{1} << R.cbw);
+                    const std::int64_t cby0 = FloorDiv64(by0, std::int64_t{1} << R.cbh);
+                    const std::int64_t cbx1 = CeilDiv64(bx1, std::int64_t{1} << R.cbw);
+                    const std::int64_t cby1 = CeilDiv64(by1, std::int64_t{1} << R.cbh);
+                    pb.nbx = static_cast<int>(cbx1 - cbx0);
+                    pb.nby = static_cast<int>(cby1 - cby0);
+                    pb.blocks.resize(static_cast<std::size_t>(pb.nbx) * static_cast<std::size_t>(pb.nby));
+                    for (int v = 0; v < pb.nby; ++v) {
+                        for (int u = 0; u < pb.nbx; ++u) {
+                            CodeBlock& cb = pb.blocks[static_cast<std::size_t>(v) * static_cast<std::size_t>(pb.nbx) +
+                                                      static_cast<std::size_t>(u)];
+                            cb.x0 = std::max((cbx0 + u) << R.cbw, bx0);
+                            cb.y0 = std::max((cby0 + v) << R.cbh, by0);
+                            cb.x1 = std::min((cbx0 + u + 1) << R.cbw, bx1);
+                            cb.y1 = std::min((cby0 + v + 1) << R.cbh, by1);
+                        }
+                    }
+                    pb.incl.emplace(pb.nbx, pb.nby);
+                    pb.zbp.emplace(pb.nbx, pb.nby);
                 }
+                R.precincts[k].push_back(std::move(pb));
+            }
+        }
+    }
+    return tc;
+}
 
-                blocks.push_back(info);
+// Capacity of codeword segment `index` in coding passes — Annex D.4.1 and
+// Table D.9: one pass per segment when every pass is terminated; in bypass
+// mode the first ten passes form one arithmetic-coded segment, after which
+// raw (SPP+MRP) and arithmetic (CUP) segments alternate; otherwise a single
+// segment holds every pass.
+int SegmentCapacity(int cbstyle, std::size_t index) {
+    if (cbstyle & kCbTermAll) return 1;
+    if (cbstyle & kCbBypass) {
+        if (index == 0) return 10;
+        return (index % 2 == 1) ? 2 : 1;
+    }
+    return 1 << 20;
+}
+
+struct PacketRef {
+    int layer, res, comp, precinct;
+    std::int64_t x, y;   // reference-grid position (position-driven orders)
+};
+
+// Order of the packets of one tile — ISO/IEC 15444-1 Annex B.12. Each
+// progression order is a lexicographic order on (layer, resolution,
+// component, precinct position); the position-driven orders (RPCL, PCRL,
+// CPRL) place a precinct at its upper-left corner on the reference grid,
+// with a precinct that starts before the tile placed at the tile's corner
+// (Annex B.12.1.3-B.12.1.5). Progression order changes (POC, Annex A.6.6)
+// split the packets into volumes, each with its own order; a packet already
+// emitted by an earlier volume is not repeated.
+std::vector<PacketRef> PacketOrder(const Tile& tile, const std::vector<Component>& comps,
+                                   const std::vector<TileComponent>& tcs) {
+    const TileParams& p = tile.params;
+    const std::size_t ncomp = tcs.size();
+
+    // Every (component, resolution, precinct) with its position.
+    struct Prec { int comp, res, precinct; std::int64_t x, y; };
+    std::vector<std::vector<std::vector<Prec>>> precs(ncomp);
+    for (std::size_t c = 0; c < ncomp; ++c) {
+        const TileComponent& tc = tcs[c];
+        const int nl = static_cast<int>(tc.res.size()) - 1;
+        precs[c].resize(tc.res.size());
+        for (int r = 0; r <= nl; ++r) {
+            const Resolution& R = tc.res[static_cast<std::size_t>(r)];
+            const int n = nl - r;
+            const std::int64_t base_x = FloorDiv64(R.x0, std::int64_t{1} << R.ppx);
+            const std::int64_t base_y = FloorDiv64(R.y0, std::int64_t{1} << R.ppy);
+            const bool misaligned_x = (R.x0 % (std::int64_t{1} << R.ppx)) != 0;
+            const bool misaligned_y = (R.y0 % (std::int64_t{1} << R.ppy)) != 0;
+            for (int k = 0; k < R.pw * R.ph; ++k) {
+                const int i = k % R.pw;
+                const int j = k / R.pw;
+                const std::int64_t sx = ((base_x + i) << R.ppx) * comps[c].dx << n;
+                const std::int64_t sy = ((base_y + j) << R.ppy) * comps[c].dy << n;
+                Prec pr{static_cast<int>(c), r, k,
+                        (i == 0 && misaligned_x) ? static_cast<std::int64_t>(tile.x0) : sx,
+                        (j == 0 && misaligned_y) ? static_cast<std::int64_t>(tile.y0) : sy};
+                precs[c][static_cast<std::size_t>(r)].push_back(pr);
             }
         }
     }
 
-    r.Align();
-    body_offset = r.BytePos();
-    return blocks;
-}
-
-// Ceiling division for non-negative results — used by the subband
-// dimension formula (Eq B-15) below, where all the arguments that occur in
-// practice for these fixtures keep the numerator non-negative; negative
-// numerators (the `xob`/`yob` subtrahend term) are handled by FloorDiv via
-// ceil(a/b) = -floor(-a/b).
-std::int32_t CeilDiv(std::int32_t num, std::int32_t den) {
-    return -FloorDiv(-num, den);
-}
-
-// Subband dimensions — ISO/IEC 15444-1 Eq (B-15). `nb` is the decomposition
-// level the subband belongs to (origin-1: nb=1 is the finest detail level);
-// (xob, yob) is the subband's orientation offset (LL=(0,0), HL=(1,0),
-// LH=(0,1), HH=(1,1)). `w`/`h` are the full tile-component dimensions
-// (origin 0, no sub-sampling — v1 scope).
-void SubbandDims(std::int32_t w, std::int32_t h, int nb, int xob, int yob, int& sbw, int& sbh) {
-    const std::int32_t two_nb = 1 << nb;
-    // nb == 0 only occurs for the LL band at resolution 0 when NL == 0,
-    // where xob == yob == 0 and the 2^(nb-1)*xob/yob subtrahend term is
-    // therefore always zero; avoid the otherwise-undefined 2^(-1) shift.
-    const std::int32_t two_nb1 = (nb >= 1) ? (1 << (nb - 1)) : 0;
-    sbw = static_cast<int>(CeilDiv(w - two_nb1 * xob, two_nb) - CeilDiv(0 - two_nb1 * xob, two_nb));
-    sbh = static_cast<int>(CeilDiv(h - two_nb1 * yob, two_nb) - CeilDiv(0 - two_nb1 * yob, two_nb));
-}
-
-// Quantization exponent epsilon_b for a subband at resolution r (0 = the
-// coarsest LL) and orientation — ISO/IEC 15444-1 Annex A.6.4 / E.1. Styles 0
-// (none) and 2 (expounded) carry one entry per subband in codestream
-// (resolution-major) order; style 1 (derived) carries only the LL entry and
-// derives the rest by Eq E-5 (eps_b = eps_0 - (NL - n_b), n_b = NL - r + 1).
-int SubbandExpn(const Image& image, int r, int orient) {
-    if (image.quant.empty()) return image.components[0].bit_depth;
-    if (image.quant_style == 1) {
-        return (r == 0) ? image.quant[0].exponent : image.quant[0].exponent - r + 1;
+    std::vector<std::vector<std::vector<int>>> next_layer(ncomp);  // packets emitted per precinct
+    for (std::size_t c = 0; c < ncomp; ++c) {
+        next_layer[c].resize(precs[c].size());
+        for (std::size_t r = 0; r < precs[c].size(); ++r) next_layer[c][r].assign(precs[c][r].size(), 0);
     }
-    const std::size_t qi = (r == 0) ? 0 : static_cast<std::size_t>(3 * (r - 1) + orient);
-    return image.quant[std::min(qi, image.quant.size() - 1)].exponent;
+
+    std::vector<PacketRef> order;
+    auto volume = [&](int prog, int rs, int re, int cs, int ce, int le) {
+        std::vector<PacketRef> v;
+        for (std::size_t c = static_cast<std::size_t>(std::max(cs, 0)); c < ncomp && static_cast<int>(c) < ce; ++c) {
+            for (std::size_t r = static_cast<std::size_t>(std::max(rs, 0));
+                 r < precs[c].size() && static_cast<int>(r) < re; ++r) {
+                for (const Prec& pr : precs[c][r]) {
+                    int& next = next_layer[c][r][static_cast<std::size_t>(pr.precinct)];
+                    for (int l = next; l < std::min(le, p.layers); ++l) {
+                        v.push_back(PacketRef{l, pr.res, pr.comp, pr.precinct, pr.x, pr.y});
+                    }
+                    next = std::max(next, std::min(le, p.layers));
+                }
+            }
+        }
+        auto key = [prog](const PacketRef& a) -> std::array<std::int64_t, 5> {
+            switch (prog) {
+                case 0: return {a.layer, a.res, a.comp, a.precinct, 0};    // LRCP
+                case 1: return {a.res, a.layer, a.comp, a.precinct, 0};    // RLCP
+                case 2: return {a.res, a.y, a.x, a.comp, a.layer};         // RPCL
+                case 3: return {a.y, a.x, a.comp, a.res, a.layer};         // PCRL
+                default: return {a.comp, a.y, a.x, a.res, a.layer};        // CPRL
+            }
+        };
+        std::stable_sort(v.begin(), v.end(), [&](const PacketRef& a, const PacketRef& b) { return key(a) < key(b); });
+        order.insert(order.end(), v.begin(), v.end());
+    };
+
+    for (const ProgressionChange& poc : p.pocs) {
+        volume(poc.order, poc.res_start, poc.res_end, poc.comp_start, poc.comp_end, poc.layer_end);
+    }
+    // Whatever the POC volumes left out follows in the default order.
+    volume(p.progression, 0, 1 << 30, 0, 1 << 30, p.layers);
+    return order;
 }
 
-// Maximum magnitude bit-plane count Mb = epsilon_b + G - 1 (Eq E-2).
-int SubbandMb(const Image& image, int r, int orient) {
-    return SubbandExpn(image, r, orient) + image.guard_bits - 1;
+// Tier-2: read every packet of a tile and attach the code-block data to the
+// code-blocks — ISO/IEC 15444-1 Annex B.9/B.10. Headers come from the tile
+// bitstream, or from the packed headers (PPM/PPT) when present.
+void ReadPackets(const Tile& tile, const std::vector<Component>& comps, std::vector<TileComponent>& tcs) {
+    const TileParams& p = tile.params;
+    const auto* body = reinterpret_cast<const std::uint8_t*>(tile.data.data());
+    const std::size_t body_len = tile.data.size();
+    const auto* hdr = tile.packed_headers ? reinterpret_cast<const std::uint8_t*>(tile.headers.data()) : body;
+    const std::size_t hdr_len = tile.packed_headers ? tile.headers.size() : body_len;
+    std::size_t body_pos = 0;
+    std::size_t packed_pos = 0;
+    std::size_t& hdr_pos = tile.packed_headers ? packed_pos : body_pos;
+
+    struct Pending { CodeBlock* blk; std::size_t seg; std::size_t len; };
+    std::vector<Pending> pending;
+
+    for (const PacketRef& pk : PacketOrder(tile, comps, tcs)) {
+        if (body_pos >= body_len && (!tile.packed_headers || hdr_pos >= hdr_len)) break;
+        const int cbstyle = p.coding[static_cast<std::size_t>(pk.comp)].cbstyle;
+        Resolution& R = tcs[static_cast<std::size_t>(pk.comp)].res[static_cast<std::size_t>(pk.res)];
+        std::vector<PrecinctBand>& prec = R.precincts[static_cast<std::size_t>(pk.precinct)];
+
+        // SOP marker segment (Annex A.8.1): 0xFF91, Lsop = 4, Nsop.
+        if (p.sop && body_pos + 6 <= body_len && body[body_pos] == 0xFF && body[body_pos + 1] == 0x91) {
+            body_pos += 6;
+        }
+
+        pending.clear();
+        PacketBitReader br(hdr + std::min(hdr_pos, hdr_len), hdr_len - std::min(hdr_pos, hdr_len));
+        if (br.ReadBit() == 1) {
+            for (PrecinctBand& pb : prec) {
+                for (int by = 0; by < pb.nby; ++by) {
+                    for (int bx = 0; bx < pb.nbx; ++bx) {
+                        CodeBlock& blk = pb.blocks[static_cast<std::size_t>(by) * static_cast<std::size_t>(pb.nbx) +
+                                                   static_cast<std::size_t>(bx)];
+                        bool contributes;
+                        if (!blk.included) {
+                            // First inclusion via the tag tree at threshold
+                            // layer+1 (Annex B.10.4).
+                            contributes = pb.incl->Decode(br, bx, by, pk.layer + 1);
+                            if (contributes) {
+                                blk.included = true;
+                                blk.zero_bitplanes = pb.zbp->DecodeValue(br, bx, by);
+                            }
+                        } else {
+                            contributes = br.ReadBit() == 1;
+                        }
+                        if (!contributes) continue;
+                        int newpasses = DecodeNumPasses(br);
+                        while (br.ReadBit() == 1) {
+                            if (++blk.lblock > 32) throw PacketDataExhausted{};
+                        }
+                        // One length per codeword segment the new passes touch
+                        // (Annex B.10.7.2).
+                        if (blk.segs.empty() || blk.segs.back().passes >= blk.segs.back().max_passes) {
+                            blk.segs.push_back(Segment{{}, 0, SegmentCapacity(cbstyle, blk.segs.size())});
+                        }
+                        while (newpasses > 0) {
+                            Segment& seg = blk.segs.back();
+                            const int take = std::min(seg.max_passes - seg.passes, newpasses);
+                            const int nbits = blk.lblock + FloorLog2(take);
+                            if (nbits > 32) throw PacketDataExhausted{};
+                            const std::size_t len = br.ReadBits(nbits);
+                            seg.passes += take;
+                            pending.push_back(Pending{&blk, blk.segs.size() - 1, len});
+                            newpasses -= take;
+                            if (newpasses > 0) {
+                                blk.segs.push_back(Segment{{}, 0, SegmentCapacity(cbstyle, blk.segs.size())});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        br.Align();
+        hdr_pos = std::min(hdr_pos + br.BytePos(), hdr_len);
+
+        // EPH marker (Annex A.8.2) closes the header.
+        if (p.eph && hdr_pos + 2 <= hdr_len && hdr[hdr_pos] == 0xFF && hdr[hdr_pos + 1] == 0x92) hdr_pos += 2;
+
+        for (const Pending& pd : pending) {
+            const std::size_t avail = body_len - std::min(body_pos, body_len);
+            const std::size_t n = std::min(pd.len, avail);
+            auto& dst = pd.blk->segs[pd.seg].data;
+            dst.insert(dst.end(), body + body_pos, body + body_pos + n);
+            body_pos += pd.len;
+        }
+        if (body_pos > body_len) break;  // the rest of the tile is cut off
+    }
 }
 
-// EBCOT bit-plane coder state for one code-block sample — ISO/IEC 15444-1
-// Annex D.
-struct SampleState {
-    bool sig = false;
-    bool sign = false;
-    std::int32_t mag = 0;
-    bool visited = false;
-    bool refined_once = false;
+// Raw (bypass) bit reader for the lazy coding passes — Annex D.6: bits MSB
+// first, and after a 0xFF byte only 7 bits of the next byte are data.
+class RawDecoder {
+public:
+    RawDecoder(const std::uint8_t* d, std::size_t n) : d_(d), n_(n) {}
+    int Decode() {
+        if (ct_ == 0) {
+            if (c_ == 0xFF) {
+                const std::uint8_t b = At(pos_);
+                if (b > 0x8F) {
+                    c_ = 0xFF;
+                    ct_ = 8;
+                } else {
+                    c_ = b;
+                    ++pos_;
+                    ct_ = 7;
+                }
+            } else {
+                c_ = At(pos_);
+                ++pos_;
+                ct_ = 8;
+            }
+        }
+        --ct_;
+        return (c_ >> ct_) & 1;
+    }
+
+private:
+    std::uint8_t At(std::size_t i) const { return i < n_ ? d_[i] : 0xFF; }
+    const std::uint8_t* d_;
+    std::size_t n_;
+    std::size_t pos_ = 0;
+    std::uint32_t c_ = 0;
+    int ct_ = 0;
 };
 
 // ZC (zero-coding) context label — ISO/IEC 15444-1 Annex D, Tables D.1-D.3.
@@ -1281,412 +1547,464 @@ int ZcContext(int orient, int h, int v, int d) {
     }
 }
 
-// Decode one EBCOT code-block — ISO/IEC 15444-1 Annex D. Returns w*h signed
-// coefficients in row-major order. `orient`: 0=LL, 1=HL, 2=LH, 3=HH.
-//
-// `mb` is the subband's maximum number of magnitude bit-planes Mb = epsilon_b +
-// G - 1 (Eq E-2). `num_zero_bitplanes` (from the tier-2 packet header, Annex
-// B.10.5, via the zero-bit-plane tag-tree) is the count of all-zero
-// most-significant bit-planes; the first coded pass is a cleanup pass for the
-// most-significant non-zero bit-plane, whose index is therefore
-// `Mb - 1 - num_zero_bitplanes`. For a fully decoded (e.g. lossless) block this
-// equals `(num_passes - 1) / 3`, but for a truncated lossy block — which stops
-// above plane 0 — only the `Mb`-derived index gives the correct bit weights.
-std::vector<std::int32_t> DecodeCodeBlock(const std::uint8_t* data, std::size_t len, int w, int h,
-                                           int num_passes, int num_zero_bitplanes, int orient, int mb,
-                                           bool reversible) {
-    MqDecoder mq(data, len);
-    std::array<MqContext, 19> ctx{};
-    // Initial context states — ISO/IEC 15444-1 Table D.7. Only three
-    // contexts take a non-zero start state: the all-zero-neighbour ZC
-    // context (index 4), the run-length context (index 3), and the UNIFORM
-    // context (index 46). Every other context — including all magnitude-
-    // refinement contexts (14/15/16) — starts at index 0.
-    ctx[0].index = 4;
-    ctx[17].index = 3;
-    ctx[18].index = 46;
+// EBCOT bit-plane coder state for one code-block sample — Annex D.
+struct SampleState {
+    bool sig = false;
+    bool sign = false;
+    std::int32_t mag = 0;
+    bool visited = false;
+    bool refined_once = false;
+    int last_plane = 0;   // bit-plane of the last bit this sample received
+};
 
+// Decode one code-block — ISO/IEC 15444-1 Annex D. Returns w*h coefficients
+// in "doubled" units, row-major: 2*|q| + 2^p for a significant sample (p =
+// the lowest bit-plane decoded, so the extra term is the mid-point of the
+// remaining uncertainty interval, Annex E.1), signed; 0 for an insignificant
+// one. With region of interest (Annex H, Maxshift) the magnitudes are
+// already scaled back.
+//
+// `mb` is the subband's number of magnitude bit-planes Mb = epsilon_b + G - 1
+// (Eq E-2). The first coded pass is a cleanup pass on bit-plane
+// Mb + roi_shift - 1 - zero_bitplanes (Annex B.10.5, D.3).
+std::vector<std::int32_t> DecodeCodeBlock(const CodeBlock& blk, int orient, int mb, int roi_shift, int cbstyle) {
+    const int w = static_cast<int>(blk.x1 - blk.x0);
+    const int h = static_cast<int>(blk.y1 - blk.y0);
+    std::vector<std::int32_t> out(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0);
+    int num_passes = 0;
+    for (const Segment& s : blk.segs) num_passes += s.passes;
+    if (!blk.included || num_passes == 0 || w <= 0 || h <= 0) return out;
+
+    std::array<MqContext, 19> ctx{};
+    auto reset_contexts = [&ctx] {
+        // Initial context states — ISO/IEC 15444-1 Table D.7: the all-zero-
+        // neighbour ZC context, the run-length context and UNIFORM start
+        // elsewhere than index 0.
+        ctx.fill(MqContext{});
+        ctx[0].index = 4;
+        ctx[17].index = 3;
+        ctx[18].index = 46;
+    };
+    reset_contexts();
+
+    const bool vsc = (cbstyle & kCbVsc) != 0;
     std::vector<SampleState> state(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
     auto idx = [w](int x, int y) { return static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x); };
-    auto in_bounds = [w, h](int x, int y) { return x >= 0 && x < w && y >= 0 && y < h; };
-    auto is_sig = [&](int x, int y) { return in_bounds(x, y) && state[idx(x, y)].sig; };
-    auto get_sign = [&](int x, int y) { return state[idx(x, y)].sign; };
+    // Neighbourhood maps with a one-sample border, so the context lookups
+    // need no bounds checks: `sigp` is 1 for a significant sample, `sgnp`
+    // its sign contribution (+1 positive, -1 negative, 0 insignificant).
+    const std::size_t stride = static_cast<std::size_t>(w) + 2;
+    std::vector<std::uint8_t> sigp(stride * (static_cast<std::size_t>(h) + 2), 0);
+    std::vector<std::int8_t> sgnp(sigp.size(), 0);
+    auto pidx = [stride](int x, int y) { return static_cast<std::size_t>(y + 1) * stride + static_cast<std::size_t>(x + 1); };
+    auto mark = [&](int x, int y, bool negative) {
+        sigp[pidx(x, y)] = 1;
+        sgnp[pidx(x, y)] = negative ? -1 : 1;
+    };
+    // In vertically causal mode the stripe below a stripe's last row counts
+    // as insignificant (Annex D.7).
+    auto below_visible = [vsc](int y) { return !(vsc && (y % 4) == 3); };
 
-    auto decode_bit = [&](int c) { return mq.Decode(ctx[static_cast<std::size_t>(c)]); };
+    int seg_index = -1;
+    int seg_left = 0;
+    bool seg_raw = false;
+    std::optional<MqDecoder> mq;
+    std::optional<RawDecoder> raw;
+    auto mq_bit = [&](int c) { return mq->Decode(ctx[static_cast<std::size_t>(c)]); };
 
-    auto sign_decode = [&](int x, int y) {
-        auto contrib = [&](int nx, int ny) -> int {
-            if (!is_sig(nx, ny)) return 0;
-            return get_sign(nx, ny) ? -1 : 1;
-        };
-        int hc = contrib(x - 1, y) + contrib(x + 1, y);
-        hc = std::clamp(hc, -1, 1);
-        int vc = contrib(x, y - 1) + contrib(x, y + 1);
-        vc = std::clamp(vc, -1, 1);
-
-        int sc_ctx;
-        int xorbit;
+    auto sign_bit = [&](int x, int y) -> bool {
+        const std::size_t c = pidx(x, y);
+        const int hc = std::clamp(sgnp[c - 1] + sgnp[c + 1], -1, 1);
+        const int vc = std::clamp(sgnp[c - stride] + (below_visible(y) ? sgnp[c + stride] : 0), -1, 1);
+        // Table D.4: context label and XOR bit from the neighbour signs.
+        int sc_ctx, xorbit;
         if (hc == 1) {
-            if (vc == 1) { sc_ctx = 13; xorbit = 0; }
-            else if (vc == 0) { sc_ctx = 12; xorbit = 0; }
-            else { sc_ctx = 11; xorbit = 0; }
+            xorbit = 0;
+            sc_ctx = (vc == 1) ? 13 : (vc == 0) ? 12 : 11;
         } else if (hc == 0) {
-            if (vc == 1) { sc_ctx = 10; xorbit = 0; }
-            else if (vc == 0) { sc_ctx = 9; xorbit = 0; }
-            else { sc_ctx = 10; xorbit = 1; }
+            xorbit = (vc == -1) ? 1 : 0;
+            sc_ctx = (vc == 0) ? 9 : 10;
         } else {
-            if (vc == 1) { sc_ctx = 11; xorbit = 1; }
-            else if (vc == 0) { sc_ctx = 12; xorbit = 1; }
-            else { sc_ctx = 13; xorbit = 1; }
+            xorbit = 1;
+            sc_ctx = (vc == 1) ? 11 : (vc == 0) ? 12 : 13;
         }
-
-        const int d = decode_bit(sc_ctx);
-        state[idx(x, y)].sign = (d ^ xorbit) != 0;
+        return (mq_bit(sc_ctx) ^ xorbit) != 0;
     };
 
-    auto neighbour_counts = [&](int x, int y, int& hh, int& vv, int& dd) {
-        hh = (is_sig(x - 1, y) ? 1 : 0) + (is_sig(x + 1, y) ? 1 : 0);
-        vv = (is_sig(x, y - 1) ? 1 : 0) + (is_sig(x, y + 1) ? 1 : 0);
-        dd = (is_sig(x - 1, y - 1) ? 1 : 0) + (is_sig(x - 1, y + 1) ? 1 : 0) +
-             (is_sig(x + 1, y - 1) ? 1 : 0) + (is_sig(x + 1, y + 1) ? 1 : 0);
+    auto counts = [&](int x, int y, int& hh, int& vv, int& dd) {
+        const std::uint8_t* up = &sigp[pidx(x, y) - stride];
+        const std::uint8_t* mid = up + stride;
+        hh = mid[-1] + mid[1];
+        vv = up[0];
+        dd = up[-1] + up[1];
+        if (below_visible(y)) {
+            const std::uint8_t* down = mid + stride;
+            vv += down[0];
+            dd += down[-1] + down[1];
+        }
     };
 
     auto mr_context = [&](int x, int y) {
-        SampleState& s = state[idx(x, y)];
-        if (!s.refined_once) {
-            int nsum = 0;
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0) continue;
-                    if (is_sig(x + dx, y + dy)) ++nsum;
-                }
-            }
-            return (nsum == 0) ? 14 : 15;
-        }
-        return 16;
+        if (state[idx(x, y)].refined_once) return 16;
+        int hh, vv, dd;
+        counts(x, y, hh, vv, dd);
+        return (hh + vv + dd == 0) ? 14 : 15;
     };
 
-    // Horizontal stripes of 4 rows (Annex D.10, Figure D.x scan order).
-    struct Stripe { int y0, h; };
-    std::vector<Stripe> stripes;
-    for (int y = 0; y < h; y += 4) stripes.push_back({y, std::min(4, h - y)});
+    int plane = mb + roi_shift - 1 - blk.zero_bitplanes;
+    for (int pass = 0; pass < num_passes && plane >= 0; ++pass) {
+        // 0 = cleanup, 1 = significance propagation, 2 = magnitude refinement.
+        const int type = (pass == 0) ? 0 : ((pass - 1) % 3 == 0 ? 1 : ((pass - 1) % 3 == 1 ? 2 : 0));
+        const bool raw_pass = (cbstyle & kCbBypass) && pass >= 10 && type != 0;
 
-    // The first (most-significant) coded bit-plane is decoded by a CLEANUP
-    // pass only; every lower plane has SPP, MRP, CUP in that order (Annex D.3).
-    // Its index is Mb - 1 - num_zero_bitplanes (Eq E-2 / Annex B.10.5).
-    int plane = mb - 1 - num_zero_bitplanes;
-
-    int pass_idx = 0;
-    int lowest_plane = plane;  // bit-plane of the last coding pass executed
-    while (pass_idx < num_passes) {
-        lowest_plane = plane;
-        int pass_type;  // 0 = CUP, 1 = SPP, 2 = MRP
-        if (pass_idx == 0) {
-            pass_type = 0;
-        } else {
-            const int m = (pass_idx - 1) % 3;
-            pass_type = (m == 0) ? 1 : (m == 1) ? 2 : 0;
+        if (seg_left == 0) {
+            // Next codeword segment: restart the arithmetic decoder (contexts
+            // carry over) or the raw reader (Annex D.4.1).
+            do {
+                ++seg_index;
+            } while (static_cast<std::size_t>(seg_index) < blk.segs.size() &&
+                     blk.segs[static_cast<std::size_t>(seg_index)].passes == 0);
+            if (static_cast<std::size_t>(seg_index) >= blk.segs.size()) break;
+            const Segment& s = blk.segs[static_cast<std::size_t>(seg_index)];
+            seg_left = s.passes;
+            seg_raw = raw_pass;
+            if (raw_pass) raw.emplace(s.data.data(), s.data.size());
+            else mq.emplace(s.data.data(), s.data.size());
         }
+        if (raw_pass != seg_raw) break;  // segment boundaries disagree with the pass types
 
-        // The "visited this bit-plane" membership flag is reset once per
-        // bit-plane — before the significance-propagation pass (and before
-        // the lone cleanup pass of the first coded plane) — NOT before every
-        // pass. This is what keeps magnitude refinement (Annex D.3.3) from
-        // refining a coefficient that became significant earlier in the SAME
-        // bit-plane: such a coefficient is marked visited by SPP/CUP and the
-        // MRP pass skips it, matching the encoder which codes no refinement
-        // bit for it until the next plane.
-        if (pass_idx == 0 || pass_type == 1) {
+        // The "visited" flag is reset once per bit-plane, before its
+        // significance pass (and before the lone first cleanup pass).
+        if (pass == 0 || type == 1) {
             for (auto& s : state) s.visited = false;
         }
 
-        if (pass_type == 1) {  // SPP
-            for (const Stripe& st : stripes) {
+        if (type == 1) {  // significance propagation (Annex D.3.1)
+            for (int y0 = 0; y0 < h; y0 += 4) {
                 for (int x = 0; x < w; ++x) {
-                    for (int dy = 0; dy < st.h; ++dy) {
-                        const int y = st.y0 + dy;
+                    for (int y = y0; y < std::min(y0 + 4, h); ++y) {
                         SampleState& s = state[idx(x, y)];
                         if (s.sig) continue;
                         int hh, vv, dd;
-                        neighbour_counts(x, y, hh, vv, dd);
+                        counts(x, y, hh, vv, dd);
                         if (hh + vv + dd == 0) continue;
-                        const int c = ZcContext(orient, hh, vv, dd);
-                        const int d = decode_bit(c);
                         s.visited = true;
-                        if (d == 1) {
+                        const int bit = raw_pass ? raw->Decode() : mq_bit(ZcContext(orient, hh, vv, dd));
+                        if (bit) {
                             s.sig = true;
                             s.mag |= (1 << plane);
-                            sign_decode(x, y);
+                            s.last_plane = plane;
+                            s.sign = raw_pass ? (raw->Decode() != 0) : sign_bit(x, y);
+                            mark(x, y, s.sign);
                         }
                     }
                 }
             }
-        } else if (pass_type == 2) {  // MRP
-            for (const Stripe& st : stripes) {
+        } else if (type == 2) {  // magnitude refinement (Annex D.3.3)
+            for (int y0 = 0; y0 < h; y0 += 4) {
                 for (int x = 0; x < w; ++x) {
-                    for (int dy = 0; dy < st.h; ++dy) {
-                        const int y = st.y0 + dy;
+                    for (int y = y0; y < std::min(y0 + 4, h); ++y) {
                         SampleState& s = state[idx(x, y)];
                         if (!s.sig || s.visited) continue;
-                        const int c = mr_context(x, y);
-                        const int d = decode_bit(c);
-                        s.mag |= (d << std::max(plane, 0));
+                        const int bit = raw_pass ? raw->Decode() : mq_bit(mr_context(x, y));
+                        s.mag |= (bit << plane);
+                        s.last_plane = plane;
                         s.refined_once = true;
                         s.visited = true;
                     }
                 }
             }
-        } else {  // CUP (cleanup)
-            for (const Stripe& st : stripes) {
+        } else {  // cleanup (Annex D.3.4)
+            for (int y0 = 0; y0 < h; y0 += 4) {
+                const int sh = std::min(4, h - y0);
                 for (int x = 0; x < w; ++x) {
-                    bool col_ok = (st.h == 4);
-                    if (col_ok) {
-                        for (int dy = 0; dy < 4; ++dy) {
-                            const int y = st.y0 + dy;
-                            const SampleState& s = state[idx(x, y)];
-                            if (s.sig || s.visited) { col_ok = false; break; }
+                    int start = 0;
+                    bool run = (sh == 4);
+                    if (run) {
+                        for (int dy = 0; dy < 4 && run; ++dy) {
+                            const SampleState& s = state[idx(x, y0 + dy)];
                             int hh, vv, dd;
-                            neighbour_counts(x, y, hh, vv, dd);
-                            if (hh + vv + dd != 0) { col_ok = false; break; }
+                            counts(x, y0 + dy, hh, vv, dd);
+                            if (s.sig || s.visited || hh + vv + dd != 0) run = false;
                         }
                     }
-                    if (col_ok) {
-                        const int r = decode_bit(17);
-                        if (r == 0) {
-                            for (int dy = 0; dy < 4; ++dy) state[idx(x, st.y0 + dy)].visited = true;
-                        } else {
-                            const int k_hi = decode_bit(18);
-                            const int k_lo = decode_bit(18);
-                            const int k = (k_hi << 1) | k_lo;
-                            for (int dy = 0; dy < 4; ++dy) {
-                                const int y = st.y0 + dy;
-                                SampleState& s = state[idx(x, y)];
-                                s.visited = true;
-                                if (dy < k) continue;
-                                if (dy == k) {
-                                    s.sig = true;
-                                    s.mag |= (1 << plane);
-                                    sign_decode(x, y);
-                                } else {
-                                    const int c = ZcContext(orient, [&] { int hh, vv, dd; neighbour_counts(x, y, hh, vv, dd); return hh; }(),
-                                                             [&] { int hh, vv, dd; neighbour_counts(x, y, hh, vv, dd); return vv; }(),
-                                                             [&] { int hh, vv, dd; neighbour_counts(x, y, hh, vv, dd); return dd; }());
-                                    const int d = decode_bit(c);
-                                    if (d == 1) {
-                                        s.sig = true;
-                                        s.mag |= (1 << plane);
-                                        sign_decode(x, y);
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        for (int dy = 0; dy < st.h; ++dy) {
-                            const int y = st.y0 + dy;
-                            SampleState& s = state[idx(x, y)];
-                            if (s.visited || s.sig) continue;
-                            int hh, vv, dd;
-                            neighbour_counts(x, y, hh, vv, dd);
-                            const int c = ZcContext(orient, hh, vv, dd);
-                            const int d = decode_bit(c);
-                            if (d == 1) {
-                                s.sig = true;
-                                s.mag |= (1 << plane);
-                                sign_decode(x, y);
-                            }
+                    if (run) {
+                        // Run-length coding (Annex D.3.4): one bit for "all
+                        // four stay insignificant", else the position of the
+                        // first significant sample.
+                        if (mq_bit(17) == 0) continue;
+                        const int k = (mq_bit(18) << 1) | mq_bit(18);
+                        SampleState& s = state[idx(x, y0 + k)];
+                        s.sig = true;
+                        s.mag |= (1 << plane);
+                        s.last_plane = plane;
+                        s.sign = sign_bit(x, y0 + k);
+                        mark(x, y0 + k, s.sign);
+                        start = k + 1;
+                    }
+                    for (int dy = start; dy < sh; ++dy) {
+                        const int y = y0 + dy;
+                        SampleState& s = state[idx(x, y)];
+                        if (s.sig || s.visited) continue;
+                        int hh, vv, dd;
+                        counts(x, y, hh, vv, dd);
+                        if (mq_bit(ZcContext(orient, hh, vv, dd))) {
+                            s.sig = true;
+                            s.mag |= (1 << plane);
+                            s.last_plane = plane;
+                            s.sign = sign_bit(x, y);
+                            mark(x, y, s.sign);
                         }
                     }
                 }
             }
+            // Segmentation symbol 1010 after each cleanup pass (Annex D.5).
+            if (cbstyle & kCbSegSym) {
+                for (int i = 0; i < 4; ++i) mq_bit(18);
+            }
         }
-        if (pass_type == 0) --plane;
-        ++pass_idx;
+
+        if (cbstyle & kCbReset) reset_contexts();
+        if (type == 0) --plane;
+        --seg_left;
     }
 
-    // Reconstruction. For the reversible (5/3) path the coefficient is the
-    // exact decoded magnitude. For the irreversible (9/7) path return the
-    // mid-point reconstruction value in OpenJPEG's "doubled" units:
-    // datap = 2*mag + 2^p (p = lowest decoded bit-plane), so the caller's
-    // dequantization datap * 0.5 * delta places the value at the centre of the
-    // remaining uncertainty interval (Annex E.1). p == 0 (fully decoded) gives
-    // the familiar 2*mag + 1.
-    const int p_min = std::max(lowest_plane, 0);
-    std::vector<std::int32_t> out(state.size());
+    // Reconstruction (Annex E.1) in doubled units: the mid-point of what the
+    // sample's own last bit-plane left uncertain. Maxshift ROI (Annex H.1):
+    // a magnitude of at least 2^s belongs to the region and is scaled down.
     for (std::size_t i = 0; i < state.size(); ++i) {
-        const std::int32_t m = state[i].mag;
-        std::int32_t v;
-        if (reversible) {
-            v = m;
-        } else if (state[i].sig) {
-            v = 2 * m + (1 << p_min);
-        } else {
-            v = 0;
+        const SampleState& s = state[i];
+        if (!s.sig) continue;
+        std::int64_t m = s.mag;
+        int p = s.last_plane;
+        if (roi_shift > 0 && m >= (std::int64_t{1} << roi_shift)) {
+            m >>= roi_shift;
+            p -= roi_shift;
         }
-        out[i] = state[i].sign ? -v : v;
+        const std::int64_t v = 2 * m + (std::int64_t{1} << std::max(p, 0));
+        out[i] = static_cast<std::int32_t>(s.sign ? -v : v);
     }
     return out;
 }
 
-// Tier-2 packet walk for one tile-component set, filling the per-component
-// Mallat-arranged coefficient planes — ISO/IEC 15444-1 Annex B.10/B.12. Walks
-// packets in the codestream's progression order (LRCP or RLCP) and accumulates
-// each code-block's coding passes and codeword bytes across all quality layers
-// before a single tier-1 (EBCOT) decode (default code-block style ⇒ one
-// codeword segment per block, so the per-layer byte runs concatenate). One
-// precinct per subband (default full-subband precincts). `tile` is the tile's
-// concatenated bitstream; `w`/`h` are the tile-component dimensions.
-void DecodeTilePackets(const Image& image, const std::uint8_t* tile, std::size_t tile_len,
-                       int w, int h, std::size_t ncomp, int cb_w_max, int cb_h_max,
-                       std::vector<std::vector<std::int32_t>>& planes) {
-    const int nl = image.levels;
-    const int layers = image.layers;
+// Exponent and mantissa of one subband's quantization step — Annex A.6.4 /
+// E.1. Styles 0 (none) and 2 (expounded) carry one entry per subband in
+// resolution-major order; style 1 (derived) carries only the LL entry and
+// derives the rest by Eq E-5.
+SubbandQuant SubbandStep(const QuantStyle& q, int r, int orient) {
+    if (q.style == 1) {
+        return SubbandQuant{(r == 0) ? q.steps[0].exponent : q.steps[0].exponent - r + 1, q.steps[0].mantissa};
+    }
+    const std::size_t qi = (r == 0) ? 0 : static_cast<std::size_t>(3 * (r - 1) + orient);
+    return q.steps[std::min(qi, q.steps.size() - 1)];
+}
 
-    struct Cblk {
-        bool included = false;
-        int num_zero_bitplanes = 0;
-        int total_passes = 0;
-        int lblock = 3;
-        std::vector<std::uint8_t> data;
-        int px = 0, py = 0, bw = 0, bh = 0, orient = 0;
-    };
-    struct Sub {
-        int nbx = 0, nby = 0;
-        std::optional<TagTree> incl;  // shared inclusion tag tree (across layers)
-        std::optional<TagTree> zbp;   // shared zero-bit-plane tag tree
-        std::vector<Cblk> blocks;     // nbx*nby, row-major
-    };
-    // state[r][c] = the subbands of resolution r for component c.
-    std::vector<std::vector<std::vector<Sub>>> state(
-        static_cast<std::size_t>(nl + 1), std::vector<std::vector<Sub>>(ncomp));
+// Synthesise a tile-component from its subband arrays — ISO/IEC 15444-1
+// Annex F.3.2 (2D_SR): at each resolution, interleave the lower resolution
+// and the three detail subbands on the resolution's own coordinates
+// (2D_INTERLEAVE: a sample at even absolute x and y is low-pass in both
+// directions), then filter the rows and the columns with the parity of the
+// resolution's origin.
+template <typename T, typename Fn>
+std::vector<T> Synthesize(const TileComponent& tc, std::vector<std::vector<std::vector<T>>>& bands, Fn idwt1d) {
+    std::vector<T> cur = std::move(bands[0][0]);
+    for (std::size_t r = 1; r < tc.res.size(); ++r) {
+        const Resolution& R = tc.res[r];
+        const Resolution& L = tc.res[r - 1];
+        const std::int64_t w = R.x1 - R.x0, h = R.y1 - R.y0;
+        const std::int64_t lw = L.x1 - L.x0;
+        std::vector<T> out(static_cast<std::size_t>(std::max<std::int64_t>(w, 0) * std::max<std::int64_t>(h, 0)), T{});
+        if (w <= 0 || h <= 0) {
+            cur = std::move(out);
+            continue;
+        }
+        const Band* bd[4] = {nullptr, &R.bands[0], &R.bands[1], &R.bands[2]};
+        auto fetch = [&](int orient, std::int64_t bx, std::int64_t by) -> T {
+            if (orient == 0) {
+                const std::int64_t lx = bx - L.x0, ly = by - L.y0;
+                if (lx < 0 || ly < 0 || lx >= lw || ly >= L.y1 - L.y0) return T{};
+                return cur[static_cast<std::size_t>(ly * lw + lx)];
+            }
+            const Band& b = *bd[orient];
+            const std::int64_t bw = b.x1 - b.x0;
+            const std::int64_t lx = bx - b.x0, ly = by - b.y0;
+            if (lx < 0 || ly < 0 || lx >= bw || ly >= b.y1 - b.y0) return T{};
+            return bands[r][static_cast<std::size_t>(orient - 1)][static_cast<std::size_t>(ly * bw + lx)];
+        };
+        for (std::int64_t y = 0; y < h; ++y) {
+            const std::int64_t ay = R.y0 + y;
+            const bool ylow = (ay & 1) == 0;
+            for (std::int64_t x = 0; x < w; ++x) {
+                const std::int64_t ax = R.x0 + x;
+                const bool xlow = (ax & 1) == 0;
+                const int orient = xlow ? (ylow ? 0 : 2) : (ylow ? 1 : 3);
+                out[static_cast<std::size_t>(y * w + x)] = fetch(orient, FloorDiv64(ax, 2), FloorDiv64(ay, 2));
+            }
+        }
+        // Rows, then columns (HOR_SR then VER_SR, Annex F.3.2).
+        std::vector<T> line;
+        for (std::int64_t y = 0; y < h; ++y) {
+            line.assign(out.begin() + y * w, out.begin() + (y + 1) * w);
+            idwt1d(line, (R.x0 & 1) != 0);
+            std::copy(line.begin(), line.end(), out.begin() + y * w);
+        }
+        line.resize(static_cast<std::size_t>(h));
+        for (std::int64_t x = 0; x < w; ++x) {
+            for (std::int64_t y = 0; y < h; ++y) line[static_cast<std::size_t>(y)] = out[static_cast<std::size_t>(y * w + x)];
+            idwt1d(line, (R.y0 & 1) != 0);
+            for (std::int64_t y = 0; y < h; ++y) out[static_cast<std::size_t>(y * w + x)] = line[static_cast<std::size_t>(y)];
+        }
+        cur = std::move(out);
+    }
+    return cur;
+}
 
-    for (int r = 0; r <= nl; ++r) {
-        std::vector<SubbandLayout> sbs;
-        std::vector<std::pair<int, int>> offs;  // quadrant placement (ox, oy)
-        if (r == 0) {
-            int sbw, sbh;
-            SubbandDims(w, h, nl, 0, 0, sbw, sbh);
-            sbs.push_back(SubbandLayout{sbw, sbh, cb_w_max, cb_h_max, 0});
-            offs.emplace_back(0, 0);
+// One decoded component of the whole image, samples as unsigned values in
+// [0, 2^bit_depth - 1] (signed components are offset by 2^(bit_depth-1)).
+struct Plane {
+    std::int64_t x0 = 0, y0 = 0;   // first sample on the component grid
+    int w = 0, h = 0;
+    int dx = 1, dy = 1;
+    int bit_depth = 8;
+    std::vector<std::int32_t> v;
+};
+
+// Decode one tile into the component planes — tier-2, tier-1,
+// dequantization (Annex E), inverse DWT (Annex F), inverse multiple-component
+// transform and DC level shift (Annex G).
+void DecodeTile(const Image& image, const Tile& tile, std::vector<Plane>& planes) {
+    const TileParams& p = tile.params;
+    const std::size_t ncomp = image.components.size();
+    std::vector<TileComponent> tcs;
+    tcs.reserve(ncomp);
+    for (std::size_t c = 0; c < ncomp; ++c) {
+        tcs.push_back(BuildTileComponent(tile, image.components[c], p.coding[c]));
+    }
+    try {
+        ReadPackets(tile, image.components, tcs);
+    } catch (const PacketDataExhausted&) {
+        // Truncated tile: decode the code-block data read so far.
+    }
+
+    std::vector<std::vector<std::int32_t>> ints(ncomp);
+    std::vector<std::vector<double>> reals(ncomp);
+    for (std::size_t c = 0; c < ncomp; ++c) {
+        const TileComponent& tc = tcs[c];
+        const CodingStyle& cs = p.coding[c];
+        const QuantStyle& q = p.quant[c];
+        const Component& comp = image.components[c];
+        const bool reversible = cs.wavelet == Wavelet::Reversible53;
+        std::vector<std::vector<std::vector<std::int32_t>>> ibands(tc.res.size());
+        std::vector<std::vector<std::vector<double>>> rbands(tc.res.size());
+        for (std::size_t r = 0; r < tc.res.size(); ++r) {
+            const Resolution& R = tc.res[r];
+            ibands[r].resize(R.bands.size());
+            rbands[r].resize(R.bands.size());
+            for (std::size_t b = 0; b < R.bands.size(); ++b) {
+                const Band& band = R.bands[b];
+                const std::int64_t bw = band.x1 - band.x0, bh = band.y1 - band.y0;
+                const std::size_t area = (bw > 0 && bh > 0) ? static_cast<std::size_t>(bw * bh) : 0;
+                const SubbandQuant step = SubbandStep(q, static_cast<int>(r), band.orient);
+                const int mb = step.exponent + q.guard_bits - 1;
+                // Step size Delta_b = (1 + mu/2^11) * 2^(R_b - eps_b), R_b =
+                // bit depth + log2 gain (Eq E-3/E-4; gains LL 0, HL/LH 1, HH 2).
+                const int gain = (band.orient == 0) ? 0 : (band.orient == 3) ? 2 : 1;
+                const double delta = (1.0 + step.mantissa / 2048.0) *
+                                     std::ldexp(1.0, comp.bit_depth + gain - step.exponent);
+                if (reversible) ibands[r][b].assign(area, 0);
+                else rbands[r][b].assign(area, 0.0);
+                for (const auto& prec : R.precincts) {
+                    const PrecinctBand& pb = prec[b];
+                    for (const CodeBlock& blk : pb.blocks) {
+                        if (!blk.included) continue;
+                        const std::vector<std::int32_t> coeffs =
+                            DecodeCodeBlock(blk, band.orient, mb, p.roi_shift[c], cs.cbstyle);
+                        const std::int64_t cw = blk.x1 - blk.x0;
+                        for (std::int64_t y = blk.y0; y < blk.y1; ++y) {
+                            for (std::int64_t x = blk.x0; x < blk.x1; ++x) {
+                                const std::int32_t v2 = coeffs[static_cast<std::size_t>((y - blk.y0) * cw + (x - blk.x0))];
+                                const std::size_t k = static_cast<std::size_t>((y - band.y0) * bw + (x - band.x0));
+                                if (reversible) {
+                                    // Doubled units back to the integer index.
+                                    ibands[r][b][k] = (v2 < 0) ? -((-v2) / 2) : v2 / 2;
+                                } else {
+                                    rbands[r][b][k] = static_cast<double>(v2) * 0.5 * delta;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (reversible) {
+            ints[c] = Synthesize(tc, ibands, [](std::vector<std::int32_t>& s, bool odd) { Idwt53_1d(s, odd); });
         } else {
-            const int nb = nl - r + 1;
-            const int low_w = static_cast<int>(CeilDiv(w, 1 << (nl - r + 1)));
-            const int low_h = static_cast<int>(CeilDiv(h, 1 << (nl - r + 1)));
-            int a, b;
-            SubbandDims(w, h, nb, 1, 0, a, b);
-            sbs.push_back(SubbandLayout{a, b, cb_w_max, cb_h_max, 1});
-            offs.emplace_back(low_w, 0);
-            SubbandDims(w, h, nb, 0, 1, a, b);
-            sbs.push_back(SubbandLayout{a, b, cb_w_max, cb_h_max, 2});
-            offs.emplace_back(0, low_h);
-            SubbandDims(w, h, nb, 1, 1, a, b);
-            sbs.push_back(SubbandLayout{a, b, cb_w_max, cb_h_max, 3});
-            offs.emplace_back(low_w, low_h);
+            reals[c] = Synthesize(tc, rbands, [](std::vector<double>& s, bool odd) { Idwt97_1d(s, odd); });
         }
-        for (std::size_t c = 0; c < ncomp; ++c) {
-            for (std::size_t s = 0; s < sbs.size(); ++s) {
-                const SubbandLayout& L = sbs[s];
-                const auto [ox, oy] = offs[s];
-                Sub sub;
-                sub.nbx = (L.width + L.cb_w - 1) / L.cb_w;
-                sub.nby = (L.height + L.cb_h - 1) / L.cb_h;
-                sub.incl.emplace(sub.nbx, sub.nby);
-                sub.zbp.emplace(sub.nbx, sub.nby);
-                sub.blocks.resize(static_cast<std::size_t>(sub.nbx) * sub.nby);
-                for (int by = 0; by < sub.nby; ++by) {
-                    for (int bx = 0; bx < sub.nbx; ++bx) {
-                        Cblk& blk = sub.blocks[static_cast<std::size_t>(by) * sub.nbx + bx];
-                        blk.px = ox + bx * L.cb_w;
-                        blk.py = oy + by * L.cb_h;
-                        blk.bw = std::min(L.cb_w, L.width - bx * L.cb_w);
-                        blk.bh = std::min(L.cb_h, L.height - by * L.cb_h);
-                        blk.orient = L.orient;
-                    }
-                }
-                state[static_cast<std::size_t>(r)][c].push_back(std::move(sub));
+    }
+
+    // Inverse multiple-component transform on components 0..2 (Annex G):
+    // RCT for reversible components, ICT for irreversible ones.
+    if (p.mct && ncomp >= 3 && tcs[0].x1 - tcs[0].x0 == tcs[1].x1 - tcs[1].x0 &&
+        tcs[0].x1 - tcs[0].x0 == tcs[2].x1 - tcs[2].x0 && tcs[0].y1 - tcs[0].y0 == tcs[1].y1 - tcs[1].y0 &&
+        tcs[0].y1 - tcs[0].y0 == tcs[2].y1 - tcs[2].y0) {
+        const bool rev = p.coding[0].wavelet == Wavelet::Reversible53 &&
+                         p.coding[1].wavelet == Wavelet::Reversible53 &&
+                         p.coding[2].wavelet == Wavelet::Reversible53;
+        const bool irr = p.coding[0].wavelet == Wavelet::Irreversible97 &&
+                         p.coding[1].wavelet == Wavelet::Irreversible97 &&
+                         p.coding[2].wavelet == Wavelet::Irreversible97;
+        if (rev) {
+            for (std::size_t i = 0; i < ints[0].size(); ++i) {
+                // Eq G-7..G-9: planes are (Y, Ub, Vr).
+                const std::int32_t y = ints[0][i], u = ints[1][i], v = ints[2][i];
+                const std::int32_t g = y - FloorDiv(u + v, 4);
+                ints[0][i] = v + g;
+                ints[1][i] = g;
+                ints[2][i] = u + g;
+            }
+        } else if (irr) {
+            for (std::size_t i = 0; i < reals[0].size(); ++i) {
+                // Eq G-6.
+                const double y = reals[0][i], cb = reals[1][i], cr = reals[2][i];
+                reals[0][i] = y + 1.402 * cr;
+                reals[1][i] = y - 0.344136 * cb - 0.714136 * cr;
+                reals[2][i] = y + 1.772 * cb;
             }
         }
     }
 
-    std::size_t cursor = 0;
-    auto parse_packet = [&](int r, int l, std::size_t c) {
-        PacketBitReader pr(tile + cursor, tile_len - cursor);
-        if (pr.ReadBit() == 0) {  // empty packet — Annex B.10.3
-            pr.Align();
-            cursor += pr.BytePos();
-            return;
-        }
-        std::vector<std::pair<Cblk*, std::size_t>> segs;
-        for (Sub& sub : state[static_cast<std::size_t>(r)][c]) {
-            for (int by = 0; by < sub.nby; ++by) {
-                for (int bx = 0; bx < sub.nbx; ++bx) {
-                    Cblk& blk = sub.blocks[static_cast<std::size_t>(by) * sub.nbx + bx];
-                    bool contributes = false;
-                    if (!blk.included) {
-                        // First inclusion via the tag tree at threshold layer+1
-                        // (Annex B.10.4).
-                        if (sub.incl->Decode(pr, bx, by, l + 1)) {
-                            blk.included = true;
-                            blk.num_zero_bitplanes = sub.zbp->DecodeValue(pr, bx, by);
-                            blk.lblock = 3;
-                            contributes = true;
-                        }
-                    } else {
-                        contributes = (pr.ReadBit() == 1);
-                    }
-                    if (contributes) {
-                        const int newpasses = DecodeNumPasses(pr);
-                        while (pr.ReadBit() == 1) ++blk.lblock;
-                        const int nbits = blk.lblock + FloorLog2(newpasses);
-                        const std::size_t seglen = pr.ReadBits(nbits);
-                        blk.total_passes += newpasses;
-                        segs.emplace_back(&blk, seglen);
-                    }
-                }
-            }
-        }
-        pr.Align();
-        std::size_t body = cursor + pr.BytePos();
-        for (auto& [blk, seglen] : segs) {
-            blk->data.insert(blk->data.end(), tile + body, tile + body + seglen);
-            body += seglen;
-        }
-        cursor = body;
-    };
-
-    if (image.progression == 0) {  // LRCP: layer, resolution, component
-        for (int l = 0; l < layers; ++l)
-            for (int r = 0; r <= nl; ++r)
-                for (std::size_t c = 0; c < ncomp; ++c) parse_packet(r, l, c);
-    } else {  // RLCP: resolution, layer, component
-        for (int r = 0; r <= nl; ++r)
-            for (int l = 0; l < layers; ++l)
-                for (std::size_t c = 0; c < ncomp; ++c) parse_packet(r, l, c);
-    }
-
-    // Tier-1 decode each included block and place it into the component plane.
-    for (int r = 0; r <= nl; ++r) {
-        for (std::size_t c = 0; c < ncomp; ++c) {
-            for (Sub& sub : state[static_cast<std::size_t>(r)][c]) {
-                for (Cblk& blk : sub.blocks) {
-                    if (!blk.included) continue;
-                    const std::vector<std::int32_t> coeffs = DecodeCodeBlock(
-                        blk.data.data(), blk.data.size(), blk.bw, blk.bh,
-                        blk.total_passes, blk.num_zero_bitplanes, blk.orient,
-                        SubbandMb(image, r, blk.orient),
-                        image.wavelet == Wavelet::Reversible53);
-                    for (int yy = 0; yy < blk.bh; ++yy) {
-                        for (int xx = 0; xx < blk.bw; ++xx) {
-                            planes[c][static_cast<std::size_t>(blk.py + yy) * static_cast<std::size_t>(w) +
-                                      static_cast<std::size_t>(blk.px + xx)] =
-                                coeffs[static_cast<std::size_t>(yy) * static_cast<std::size_t>(blk.bw) +
-                                       static_cast<std::size_t>(xx)];
-                        }
-                    }
-                }
+    // DC level shift and clamp (Annex G.1.2), then place the tile-component
+    // into its image plane.
+    for (std::size_t c = 0; c < ncomp; ++c) {
+        const TileComponent& tc = tcs[c];
+        const Component& comp = image.components[c];
+        Plane& pl = planes[c];
+        const std::int64_t w = tc.x1 - tc.x0, h = tc.y1 - tc.y0;
+        if (w <= 0 || h <= 0) continue;
+        const std::int32_t half = 1 << (comp.bit_depth - 1);
+        const std::int32_t maxv = (1 << comp.bit_depth) - 1;
+        const bool reversible = p.coding[c].wavelet == Wavelet::Reversible53;
+        for (std::int64_t y = 0; y < h; ++y) {
+            const std::int64_t py = tc.y0 + y - pl.y0;
+            if (py < 0 || py >= pl.h) continue;
+            for (std::int64_t x = 0; x < w; ++x) {
+                const std::int64_t px = tc.x0 + x - pl.x0;
+                if (px < 0 || px >= pl.w) continue;
+                const std::size_t i = static_cast<std::size_t>(y * w + x);
+                const std::int64_t v = reversible ? ints[c][i] : std::llround(reals[c][i]);
+                // Unsigned samples are level-shifted by +2^(B-1); signed ones
+                // are kept centred and offset the same way for output.
+                pl.v[static_cast<std::size_t>(py * pl.w + px)] =
+                    static_cast<std::int32_t>(std::clamp<std::int64_t>(v + half, 0, maxv));
             }
         }
     }
 }
+
+enum class ColourModel { Gray, Rgb, Ycc, Cmyk };
+
+}  // namespace
 
 }  // namespace detail
 
@@ -1698,236 +2016,206 @@ DecodedImage Decode(std::span<const std::byte> input) {
     // Framing detect — ISO/IEC 15444-1 Annex A.4.1 (raw codestream, starts
     // with SOC 0xFF4F) or Annex I.5.1 (JP2 file, starts with the 12-byte
     // signature box).
-    std::span<const std::byte> codestream;
-    int enum_cs = -1;  // -1 = unknown (raw codestream or no colr box)
+    detail::Jp2Info jp2;
+    bool boxed = false;
     if (input.size() >= 2 && static_cast<std::uint8_t>(input[0]) == 0xFF &&
         static_cast<std::uint8_t>(input[1]) == 0x4F) {
-        codestream = input;
+        jp2.codestream = input;
     } else if (input.size() >= 12) {
-        codestream = detail::Jp2FindCodestream(input, &enum_cs);
+        jp2 = detail::Jp2Parse(input);
+        boxed = true;
     } else {
         throw std::runtime_error("jpx::Decode: not a JPEG 2000 codestream or JP2 file");
     }
 
-    const detail::Image image = detail::ParseCodestream(codestream);
-
-    // v1 scope: 5/3 reversible or 9/7 irreversible; 1, 3, or 4 components.
-    // The 3-component colour transform is RCT/ICT (Annex G); the 4-component
-    // case is CMYK (colr EnumCS 12), decoded via the 9/7 path the real-world
-    // images use (5/3 CMYK does not occur in scope and is rejected below).
+    const detail::Image image = detail::ParseCodestream(jp2.codestream);
     const std::size_t ncomp = image.components.size();
-    const bool cmyk = (ncomp == 4);
-    if (cmyk && enum_cs != 12) {
-        throw std::runtime_error("jpx::Decode: 4-component non-CMYK colour space unsupported");
+
+    // Component planes on their own (possibly sub-sampled) grids (Annex B.2).
+    std::vector<detail::Plane> planes(ncomp);
+    const std::int64_t xsiz = static_cast<std::int64_t>(image.x0) + image.width;
+    const std::int64_t ysiz = static_cast<std::int64_t>(image.y0) + image.height;
+    for (std::size_t c = 0; c < ncomp; ++c) {
+        const detail::Component& comp = image.components[c];
+        detail::Plane& pl = planes[c];
+        pl.dx = comp.dx;
+        pl.dy = comp.dy;
+        pl.bit_depth = comp.bit_depth;
+        pl.x0 = detail::CeilDiv64(image.x0, comp.dx);
+        pl.y0 = detail::CeilDiv64(image.y0, comp.dy);
+        pl.w = static_cast<int>(detail::CeilDiv64(xsiz, comp.dx) - pl.x0);
+        pl.h = static_cast<int>(detail::CeilDiv64(ysiz, comp.dy) - pl.y0);
+        // Areas no tile covers (missing tile data) stay at the zero level.
+        pl.v.assign(static_cast<std::size_t>(pl.w) * static_cast<std::size_t>(pl.h),
+                    comp.is_signed ? (1 << (comp.bit_depth - 1)) : 0);
     }
-    if (cmyk && image.wavelet != detail::Wavelet::Irreversible97) {
-        throw std::runtime_error("jpx::Decode: 4-component CMYK requires the 9/7 path");
-    }
-    if (ncomp != 1 && ncomp != 3 && ncomp != 4) {
-        throw std::runtime_error("jpx::Decode: unsupported component count (expected 1, 3, or 4)");
+    for (const detail::Tile& tile : image.tiles) {
+        if (tile.data.empty()) continue;
+        detail::DecodeTile(image, tile, planes);
     }
 
-    // Output canvas (RGBA). Each tile is decoded independently and composited
-    // at its canvas offset — ISO/IEC 15444-1 Annex B.3.
+    // Channels: components, or palette columns selected by the cmap box
+    // (Annex I.5.3.4/I.5.3.5).
+    std::vector<detail::Plane> channels;
+    if (boxed && !jp2.palette.empty() && !jp2.channel_map.empty()) {
+        for (const auto& m : jp2.channel_map) {
+            if (static_cast<std::size_t>(m.component) >= ncomp) {
+                throw std::runtime_error("jpx: cmap refers to a missing component");
+            }
+            const detail::Plane& src = planes[static_cast<std::size_t>(m.component)];
+            if (!m.use_palette) {
+                channels.push_back(src);
+                continue;
+            }
+            if (static_cast<std::size_t>(m.palette_column) >= jp2.palette.size()) {
+                throw std::runtime_error("jpx: cmap refers to a missing palette column");
+            }
+            const auto& col = jp2.palette[static_cast<std::size_t>(m.palette_column)];
+            detail::Plane out = src;
+            out.bit_depth = col.bit_depth;
+            const std::int32_t last = static_cast<std::int32_t>(col.values.size()) - 1;
+            for (auto& v : out.v) {
+                const std::int32_t e = std::clamp(v, 0, std::max(last, 0));
+                std::int32_t pv = col.values.empty() ? 0 : col.values[static_cast<std::size_t>(e)];
+                if (col.is_signed) pv += 1 << (col.bit_depth - 1);
+                v = pv;
+            }
+            channels.push_back(std::move(out));
+        }
+    } else {
+        channels = std::move(planes);
+    }
+
+    // Colour model — from the colr box when present (Table I.10 enumerated
+    // spaces, or the ICC profile's colour space), else from the channel count.
+    detail::ColourModel model;
+    const int ec = jp2.enum_cs;
+    if (ec == 12) model = detail::ColourModel::Cmyk;
+    else if (ec == 0 || ec == 15 || ec == 17) model = detail::ColourModel::Gray;
+    else if (ec == 1 || ec == 3 || ec == 4 || ec == 18 || ec == 24) model = detail::ColourModel::Ycc;
+    else if (ec >= 0) model = detail::ColourModel::Rgb;
+    else if (jp2.icc_space == 1) model = detail::ColourModel::Gray;
+    else if (jp2.icc_space == 3) model = detail::ColourModel::Rgb;
+    else if (jp2.icc_space == 4) model = detail::ColourModel::Cmyk;
+    else model = (channels.size() >= 4) ? detail::ColourModel::Cmyk
+               : (channels.size() == 3) ? detail::ColourModel::Rgb
+               : detail::ColourModel::Gray;
+    std::size_t ncolour = (model == detail::ColourModel::Gray) ? 1 : (model == detail::ColourModel::Cmyk) ? 4 : 3;
+
+    // Channel roles — cdef (Annex I.5.3.6) when present: colour channels by
+    // association, opacity channels as alpha; else the first channels in
+    // order.
+    std::vector<int> colour(ncolour, -1);
+    int alpha = -1;
+    if (boxed && !jp2.channel_defs.empty()) {
+        for (const auto& d : jp2.channel_defs) {
+            if (d.channel < 0 || static_cast<std::size_t>(d.channel) >= channels.size()) continue;
+            if (d.type == 0 && d.assoc >= 1 && static_cast<std::size_t>(d.assoc) <= ncolour) {
+                colour[static_cast<std::size_t>(d.assoc - 1)] = d.channel;
+            } else if ((d.type == 1 || d.type == 2) && alpha < 0) {
+                alpha = d.channel;
+            }
+        }
+    }
+    for (std::size_t i = 0, next = 0; i < ncolour; ++i) {
+        if (colour[i] >= 0) continue;
+        while (next < channels.size() && (static_cast<int>(next) == alpha ||
+                                          std::find(colour.begin(), colour.end(), static_cast<int>(next)) != colour.end())) {
+            ++next;
+        }
+        colour[i] = (next < channels.size()) ? static_cast<int>(next++) : -1;
+    }
+    if (colour[0] < 0) throw std::runtime_error("jpx::Decode: no colour channel");
+    for (int& ch : colour) {
+        if (ch < 0) {
+            // Too few channels for the declared space: fall back to grey.
+            model = detail::ColourModel::Gray;
+            ncolour = 1;
+            break;
+        }
+    }
+
     DecodedImage out;
     out.width = image.width;
     out.height = image.height;
     out.components = 4;
-    out.pixels.assign(static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4,
-                      std::byte{0});
-    const std::size_t canvas_w = image.width;
+    const std::size_t npix = static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height);
+    out.pixels.assign(npix * 4, std::byte{0xFF});
+    if (alpha >= 0) out.alpha.assign(npix, 0xFF);
 
-    const int nl = image.levels;
-    const int cb_w_max = 1 << (image.cb_w_exp + 2);
-    const int cb_h_max = 1 << (image.cb_h_exp + 2);
-
-    for (const detail::Tile& current_tile : image.tiles) {
-        const int w = static_cast<int>(current_tile.x1 - current_tile.x0);
-        const int h = static_cast<int>(current_tile.y1 - current_tile.y0);
-        const auto* tile = reinterpret_cast<const std::uint8_t*>(current_tile.data.data());
-        const std::size_t tile_len = current_tile.data.size();
-
-    // Per-component planes in the standard Mallat quadrant arrangement —
-    // ISO/IEC 15444-1 Annex F.4. The inverse DWT operates in place on each.
-    std::vector<std::vector<std::int32_t>> planes(
-        ncomp, std::vector<std::int32_t>(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0));
-
-    // Tier-2 packet walk (LRCP/RLCP, all quality layers, one precinct per
-    // subband) — accumulates each code-block's coding passes across layers and
-    // fills `planes` with the quantized coefficients (Annex B.10/B.12).
-    detail::DecodeTilePackets(image, tile, tile_len, w, h, ncomp, cb_w_max, cb_h_max, planes);
-
-    const detail::Component& comp0 = image.components[0];
-    const std::int32_t shift = 1 << (comp0.bit_depth - 1);
-    const std::int32_t max_val = (1 << comp0.bit_depth) - 1;
-    const std::size_t npix = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
-    const bool irreversible = (image.wavelet == detail::Wavelet::Irreversible97);
-
-    // Per-pixel R/G/B in the level-shifted (pre-DC-shift) domain. The 5/3 and
-    // 9/7 tracks fill these differently (integer synthesis + RCT vs.
-    // dequantised float synthesis + ICT) but share the final DC level-shift,
-    // clamp, and RGBA packing below.
-    std::vector<std::int32_t> r_plane(npix), g_plane(npix), b_plane(npix);
-
-    if (!irreversible) {
-        // Inverse 5/3 DWT, per component, NL decomposition levels — ISO/IEC
-        // 15444-1 Annex F.3.7/F.4. The coefficients are exact integers.
-        for (std::size_t c = 0; c < ncomp; ++c) {
-            detail::Idwt2dMallat53(planes[c], static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), nl);
+    // Sample of channel `ch` at image pixel (x, y): the component sample
+    // whose grid cell covers the reference-grid point (Annex B.2). The
+    // column and row of each pixel are precomputed per channel.
+    std::vector<std::vector<std::size_t>> col_of(channels.size()), row_of(channels.size());
+    for (std::size_t ch = 0; ch < channels.size(); ++ch) {
+        const detail::Plane& pl = channels[ch];
+        col_of[ch].resize(image.width);
+        row_of[ch].resize(image.height);
+        for (std::int64_t x = 0; x < image.width; ++x) {
+            col_of[ch][static_cast<std::size_t>(x)] = static_cast<std::size_t>(
+                std::clamp<std::int64_t>(detail::FloorDiv64(image.x0 + x, pl.dx) - pl.x0, 0, pl.w - 1));
         }
-        for (std::size_t i = 0; i < npix; ++i) {
-            if (ncomp == 3) {
-                // Inverse reversible colour transform (RCT) — ISO/IEC 15444-1
-                // Annex G.2, Eq (G-7..G-9). Planes are (Y, Ub, Vr).
-                const std::int32_t y_val = planes[0][i];
-                const std::int32_t ub = planes[1][i];
-                const std::int32_t vr = planes[2][i];
-                const std::int32_t g_centered = y_val - detail::FloorDiv(ub + vr, 4);
-                r_plane[i] = vr + g_centered;
-                g_plane[i] = g_centered;
-                b_plane[i] = ub + g_centered;
-            } else {
-                r_plane[i] = g_plane[i] = b_plane[i] = planes[0][i];
-            }
-        }
-    } else {
-        // Inverse quantization (ISO/IEC 15444-1 Annex E.1, Eq E-3..E-5) feeding
-        // the irreversible 9/7 synthesis. Each subband's quantized integer
-        // coefficient q is reconstructed mid-point as sign*(|q| + 0.5)*delta_b
-        // (the reconstruction parameter r = 0.5; insignificant samples stay 0),
-        // with the step size delta_b = (1 + mu_b/2^11) * 2^(R_b - eps_b),
-        // R_b = bit_depth + log2(gain_b) (Eq E-4 sub-band gains: LL 0, HL/LH 1,
-        // HH 2).
-        const int bit_depth = comp0.bit_depth;
-        auto subband_delta = [&](int r, int orient) -> double {
-            const int gain = (orient == 0) ? 0 : (orient == 3) ? 2 : 1;
-            const int rb = bit_depth + gain;
-            const int expn = detail::SubbandExpn(image, r, orient);
-            int mant;
-            if (image.quant.empty()) {
-                mant = 0;
-            } else if (image.quant_style == 1) {  // derived: mantissa shared with the LL entry
-                mant = image.quant[0].mantissa;
-            } else {  // none / expounded: one entry per subband
-                const std::size_t qi = (r == 0) ? 0 : static_cast<std::size_t>(3 * (r - 1) + orient);
-                mant = image.quant[std::min(qi, image.quant.size() - 1)].mantissa;
-            }
-            return (1.0 + static_cast<double>(mant) / 2048.0) * std::ldexp(1.0, rb - expn);
-        };
-
-        std::vector<std::vector<double>> fplanes(ncomp, std::vector<double>(npix, 0.0));
-        for (std::size_t c = 0; c < ncomp; ++c) {
-            auto put = [&](int x0, int y0, int bw, int bh, double delta) {
-                for (int yy = 0; yy < bh; ++yy) {
-                    for (int xx = 0; xx < bw; ++xx) {
-                        const std::size_t k =
-                            static_cast<std::size_t>(y0 + yy) * static_cast<std::size_t>(w) +
-                            static_cast<std::size_t>(x0 + xx);
-                        // planes hold datap = 2*mag + 2^p (DecodeCodeBlock,
-                        // irreversible path); the reconstructed coefficient is
-                        // datap * 0.5 * delta (Annex E.1 mid-point).
-                        const std::int32_t q = planes[c][k];
-                        if (q == 0) continue;
-                        const double half = static_cast<double>(q < 0 ? -q : q) * 0.5;
-                        fplanes[c][k] = (q < 0 ? -half : half) * delta;
-                    }
-                }
-            };
-            int sbw, sbh;
-            detail::SubbandDims(w, h, nl, /*xob=*/0, /*yob=*/0, sbw, sbh);  // resolution-0 LL
-            put(0, 0, sbw, sbh, subband_delta(0, 0));
-            for (int r = 1; r <= nl; ++r) {
-                const int nb = nl - r + 1;
-                const int low_w = static_cast<int>(detail::CeilDiv(w, 1 << (nl - r + 1)));
-                const int low_h = static_cast<int>(detail::CeilDiv(h, 1 << (nl - r + 1)));
-                int hl_w, hl_h, lh_w, lh_h, hh_w, hh_h;
-                detail::SubbandDims(w, h, nb, /*xob=*/1, /*yob=*/0, hl_w, hl_h);
-                detail::SubbandDims(w, h, nb, /*xob=*/0, /*yob=*/1, lh_w, lh_h);
-                detail::SubbandDims(w, h, nb, /*xob=*/1, /*yob=*/1, hh_w, hh_h);
-                put(low_w, 0, hl_w, hl_h, subband_delta(r, 1));
-                put(0, low_h, lh_w, lh_h, subband_delta(r, 2));
-                put(low_w, low_h, hh_w, hh_h, subband_delta(r, 3));
-            }
-            detail::Idwt2dMallat97(fplanes[c], static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), nl);
-        }
-
-        for (std::size_t i = 0; i < npix; ++i) {
-            double c0, c1, c2;  // components 0..2 after the optional inverse MCT
-            if (image.mct && ncomp >= 3) {
-                // Inverse irreversible colour transform (ICT) on components
-                // 0..2 — ISO/IEC 15444-1 Annex G.1, Eq (G-6). For a 3-component
-                // image these are (Y, Cb, Cr); for 4-component CMYK the MCT was
-                // applied to the first three channels only (component 3 = K is
-                // untouched, matching the encoder).
-                const double y_val = fplanes[0][i];
-                const double cb = fplanes[1][i];
-                const double cr = fplanes[2][i];
-                c0 = y_val + 1.402 * cr;
-                c1 = y_val - 0.344136 * cb - 0.714136 * cr;
-                c2 = y_val + 1.772 * cb;
-            } else {
-                c0 = fplanes[0][i];
-                c1 = (ncomp >= 3) ? fplanes[1][i] : fplanes[0][i];
-                c2 = (ncomp >= 3) ? fplanes[2][i] : fplanes[0][i];
-            }
-            if (cmyk) {
-                // DC level-shift the four components to 0..255 C/M/Y/K, then
-                // CMYK -> RGB exactly as OpenJPEG color_cmyk_to_rgb: sX = 1/255;
-                // invert; R = 255*C*K, G = 255*M*K, B = 255*Y*K (truncated).
-                // The result is already final RGB in 0..255, so the shared
-                // level-shift loop below skips it (guarded by `cmyk`).
-                // lvl() yields a level-shifted sample in [0, max_val]; the
-                // CMYK->RGB ratios use it normalised to [0,1] (max_val, not a
-                // hardcoded 255, so >8-bit components normalise correctly).
-                const double scale = static_cast<double>(max_val);
-                const auto lvl = [&](double v) {
-                    return std::clamp(static_cast<std::int32_t>(std::lround(v)) + shift, 0, max_val);
-                };
-                const double cc = 1.0 - lvl(c0) / scale;
-                const double mm = 1.0 - lvl(c1) / scale;
-                const double yy = 1.0 - lvl(c2) / scale;
-                const double kk = 1.0 - lvl(fplanes[3][i]) / scale;
-                r_plane[i] = static_cast<std::int32_t>(255.0 * cc * kk);
-                g_plane[i] = static_cast<std::int32_t>(255.0 * mm * kk);
-                b_plane[i] = static_cast<std::int32_t>(255.0 * yy * kk);
-            } else {
-                r_plane[i] = static_cast<std::int32_t>(std::lround(c0));
-                g_plane[i] = static_cast<std::int32_t>(std::lround(c1));
-                b_plane[i] = static_cast<std::int32_t>(std::lround(c2));
-            }
+        for (std::int64_t y = 0; y < image.height; ++y) {
+            row_of[ch][static_cast<std::size_t>(y)] = static_cast<std::size_t>(
+                std::clamp<std::int64_t>(detail::FloorDiv64(image.y0 + y, pl.dy) - pl.y0, 0, pl.h - 1) * pl.w);
         }
     }
-
-    // Composite this tile's pixels into the canvas at its offset (Annex B.3).
-    // DC level-shift + clamp — ISO/IEC 15444-1 Annex G.1.2 / G.2 (applied after
-    // the inverse colour transform). The CMYK path already produced final RGB
-    // (level-shift folded into the CMYK->RGB conversion), so it only clamps.
-    // Non-CMYK samples live in [0, max_val] (max_val = 2^bit_depth-1); scale
-    // them down to 8-bit RGBA for output. CMYK already produced 0..255 RGB, so
-    // it is packed as-is (field 33342_*_16bit_RGB / _CMYK).
-    const auto to8 = [&](std::int32_t v) -> std::uint8_t {
-        if (cmyk || max_val == 255) return static_cast<std::uint8_t>(v);
-        return static_cast<std::uint8_t>(
-            (static_cast<std::int64_t>(v) * 255 + max_val / 2) / max_val);
+    auto sample = [&](int ch, std::int64_t x, std::int64_t y) -> std::int32_t {
+        const auto c = static_cast<std::size_t>(ch);
+        return channels[c].v[row_of[c][static_cast<std::size_t>(y)] + col_of[c][static_cast<std::size_t>(x)]];
     };
-    for (std::size_t i = 0; i < npix; ++i) {
-        const std::int32_t dc = cmyk ? 0 : shift;
-        const std::int32_t r_val = std::clamp(r_plane[i] + dc, 0, max_val);
-        const std::int32_t g_val = std::clamp(g_plane[i] + dc, 0, max_val);
-        const std::int32_t b_val = std::clamp(b_plane[i] + dc, 0, max_val);
+    auto max_of = [&](int ch) { return (1 << channels[static_cast<std::size_t>(ch)].bit_depth) - 1; };
+    // Scale a [0, max] sample to 8 bits, rounding.
+    auto to8 = [](std::int64_t v, std::int64_t maxv) -> std::uint8_t {
+        if (maxv == 255) return static_cast<std::uint8_t>(v);
+        return static_cast<std::uint8_t>((v * 255 + maxv / 2) / maxv);
+    };
 
-        const std::size_t tx = i % static_cast<std::size_t>(w);
-        const std::size_t ty = i / static_cast<std::size_t>(w);
-        const std::size_t cidx =
-            ((static_cast<std::size_t>(current_tile.y0) + ty) * canvas_w +
-             (static_cast<std::size_t>(current_tile.x0) + tx)) * 4;
-        out.pixels[cidx + 0] = static_cast<std::byte>(to8(r_val));
-        out.pixels[cidx + 1] = static_cast<std::byte>(to8(g_val));
-        out.pixels[cidx + 2] = static_cast<std::byte>(to8(b_val));
-        out.pixels[cidx + 3] = static_cast<std::byte>(0xFF);
+    for (std::int64_t y = 0; y < image.height; ++y) {
+        for (std::int64_t x = 0; x < image.width; ++x) {
+            const std::size_t o = static_cast<std::size_t>(y * image.width + x);
+            std::uint8_t rgb[3];
+            switch (model) {
+                case detail::ColourModel::Gray: {
+                    const std::uint8_t g = to8(sample(colour[0], x, y), max_of(colour[0]));
+                    rgb[0] = rgb[1] = rgb[2] = g;
+                    break;
+                }
+                case detail::ColourModel::Rgb:
+                    for (int k = 0; k < 3; ++k) rgb[k] = to8(sample(colour[k], x, y), max_of(colour[k]));
+                    break;
+                case detail::ColourModel::Ycc: {
+                    // YCbCr to RGB (sYCC, IEC 61966-2-1 Amd 1): chroma is
+                    // centred on 2^(B-1).
+                    const std::int64_t maxv = max_of(colour[0]);
+                    const double yy = sample(colour[0], x, y);
+                    const double cb = sample(colour[1], x, y) - (max_of(colour[1]) + 1) / 2.0;
+                    const double cr = sample(colour[2], x, y) - (max_of(colour[2]) + 1) / 2.0;
+                    const double v[3] = {yy + 1.402 * cr, yy - 0.344136 * cb - 0.714136 * cr, yy + 1.772 * cb};
+                    for (int k = 0; k < 3; ++k) {
+                        rgb[k] = to8(std::clamp<std::int64_t>(std::llround(v[k]), 0, maxv), maxv);
+                    }
+                    break;
+                }
+                case detail::ColourModel::Cmyk: {
+                    // CMYK to RGB as OpenJPEG's color_cmyk_to_rgb: R = 255 *
+                    // (1 - C) * (1 - K), truncated.
+                    double f[4];
+                    for (int k = 0; k < 4; ++k) {
+                        f[k] = 1.0 - static_cast<double>(sample(colour[static_cast<std::size_t>(k)], x, y)) /
+                                         max_of(colour[static_cast<std::size_t>(k)]);
+                    }
+                    for (int k = 0; k < 3; ++k) rgb[k] = static_cast<std::uint8_t>(255.0 * f[k] * f[3]);
+                    break;
+                }
+            }
+            out.pixels[o * 4 + 0] = static_cast<std::byte>(rgb[0]);
+            out.pixels[o * 4 + 1] = static_cast<std::byte>(rgb[1]);
+            out.pixels[o * 4 + 2] = static_cast<std::byte>(rgb[2]);
+            if (alpha >= 0) out.alpha[o] = to8(sample(alpha, x, y), max_of(alpha));
+        }
     }
-    }  // for each tile
     return out;
 }
 
-}
+}  // namespace foundation::jpx

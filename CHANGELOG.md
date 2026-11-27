@@ -14,6 +14,24 @@ may change in any release.
 
 ## [Unreleased]
 
+### Added
+
+- JPEG 2000 (`/JPXDecode`) images now decode with the full Part 1 feature set: the RPCL, PCRL and
+  CPRL progression orders and progression order changes (POC), precincts, sub-sampled components
+  (for example 4:2:0 sYCC), image and tile-grid offsets, every code-block style switch (bypass,
+  reset, terminate-all, vertically causal, predictable termination, segmentation symbols),
+  SOP/EPH markers, packed packet headers (PPM/PPT), coding and quantization overrides in
+  tile-part headers and per component (COC/QCC), region of interest (Maxshift), palettised JP2
+  files (`pclr`/`cmap`), channel definitions (`cdef`) and ICC colour boxes. These images used to
+  render blank. A truncated codestream now decodes as far as its data goes instead of failing.
+- `/SMaskInData` on a JPEG 2000 image: its opacity channel becomes the image's soft mask.
+
+### Fixed
+
+- Images with a soft mask (`/SMask`) are composited with straight alpha. Their partly transparent
+  pixels used to come out too light, because the colour was not weighted by the mask.
+- JPEG 2000 decoding is about 40% faster.
+
 ## [26.11] - 2026-11-27
 
 ### Added

@@ -21,3 +21,6 @@ stub_methods.json
 
 # Local working notes (design specs, plans) — not part of the repository
 docs/
+
+# Python bytecode from the fixture generators
+__pycache__/

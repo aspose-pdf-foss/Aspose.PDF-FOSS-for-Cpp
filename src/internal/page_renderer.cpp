@@ -1574,6 +1574,17 @@ ResolvedImage BuildResolvedImageBase(
                     || dec.width == 0 || dec.height == 0) {
                 return out;
             }
+            // §8.9.5.3 / Table 89: with /SMaskInData 1 or 2 the JPX
+            // opacity channel is the image's soft mask (an explicit
+            // /SMask, applied later, still replaces it).
+            if (!dec.alpha.empty()) {
+                const auto* sm = DictGet(st.header, "SMaskInData");
+                if (sm && AsNumber(*sm) != 0.0) {
+                    for (std::size_t i = 0; i < dec.alpha.size(); ++i) {
+                        dec.pixels[i * 4 + 3] = std::byte{dec.alpha[i]};
+                    }
+                }
+            }
             out.valid = true;
             out.width = dec.width;
             out.height = dec.height;
