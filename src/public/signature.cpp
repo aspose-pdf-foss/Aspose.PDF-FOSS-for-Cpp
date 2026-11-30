@@ -52,6 +52,8 @@ const std::vector<int>& Signature::ByteRange() const noexcept {
 }
 
 bool Signature::UseLtv() const noexcept { return use_ltv_; }
+bool Signature::UseRsaPss() const noexcept { return use_rsa_pss_; }
+void Signature::UseRsaPss(bool v) noexcept { use_rsa_pss_ = v; }
 void Signature::UseLtv(bool v) noexcept { use_ltv_ = v; }
 
 bool Signature::AvoidEstimatingSignatureLength() const noexcept {

@@ -12607,6 +12607,7 @@ void Document::SignInternal(const SignatureRequest& req) {
                 reinterpret_cast<const std::byte*>(raw.data()), raw.size()),
             req.pfx_password);
     }
+    signer.rsa_pss = req.rsa_pss && signer.ec_curve_oid.empty();
     const std::string signer_name = req.name.empty() ? signer.name : req.name;
     // Reserve room for the CMS: its size does not depend on the content.
     const std::size_t capacity = std::max(

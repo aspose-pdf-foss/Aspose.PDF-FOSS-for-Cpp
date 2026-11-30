@@ -84,6 +84,7 @@ void PdfFileSignature::Sign(const std::string& sigName,
     req.reason = reason;
     req.contact = contact;
     req.location = location;
+    req.rsa_pss = signature.UseRsaPss();
     req.contents_capacity =
         static_cast<std::size_t>(signature.DefaultSignatureLength() > 0
                                      ? signature.DefaultSignatureLength()
@@ -115,6 +116,7 @@ void PdfFileSignature::Certify(
         req.pfx_password = certificate_password_;
     }
     if (s != nullptr) {
+        req.rsa_pss = s->UseRsaPss();
         req.reason = s->Reason();
         req.contact = s->ContactInfo();
         req.location = s->Location();

@@ -138,6 +138,8 @@ public:
         std::string pfx_password;
         // Certifying signature: the DocMDP /P value (1..3), 0 = approval.
         int docmdp_permissions = 0;
+        // RSA keys: sign with RSASSA-PSS instead of PKCS#1 v1.5.
+        bool rsa_pss = false;
     };
 
     // One read-back signature (backs PdfFileSignature enumerate / read /

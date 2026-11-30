@@ -91,6 +91,8 @@ may change in any release.
   is read from and written to `/AA /C`; the calculation order `/CO` is loaded into
   `Form::CalculatedFields`; new `Form::Recalculate()` runs them in order, and Save does so when
   `Form::AutoRecalculate` is set.
+- RSASSA-PSS signing: `Signature::UseRsaPss(true)` signs with an RSA key using PSS (SHA-256,
+  MGF1-SHA-256, 32-byte salt) instead of PKCS#1 v1.5; OpenSSL verifies the result.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 

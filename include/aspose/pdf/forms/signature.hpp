@@ -75,6 +75,11 @@ public:
     bool ShowProperties() const noexcept;
     void ShowProperties(bool value) noexcept;
 
+    // With an RSA key, sign with RSASSA-PSS (SHA-256, MGF1-SHA-256, 32-byte
+    // salt) instead of PKCS#1 v1.5. Ignored for EC keys. Default false.
+    bool UseRsaPss() const noexcept;
+    void UseRsaPss(bool value) noexcept;
+
 protected:
     std::string pfx_path_;
     std::string pfx_password_;
@@ -90,6 +95,7 @@ private:
     bool avoid_estimating_signature_length_ = false;
     int default_signature_length_ = 8192;
     bool show_properties_ = false;
+    bool use_rsa_pss_ = false;
     // Set when read from a loaded document's signature field.
     const Aspose::Pdf::Document* document_ = nullptr;
     std::string field_name_;

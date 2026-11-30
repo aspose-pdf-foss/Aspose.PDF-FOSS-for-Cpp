@@ -6,6 +6,7 @@
 // Signature::Verify on a loaded document's signature field.
 // =============================================================================
 
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -292,4 +293,42 @@ TEST(PdfFileSignaturePfx, OpenSslVerifiesPfxSignature) {
     OpenSslVerify("ec256.p12", "ec_ca.pem");
     OpenSslVerify("ec384.p12", "ec_ca.pem");
     OpenSslVerify("ec521.p12", "ec_ca.pem");
+}
+
+TEST(PdfFileSignaturePfx, RsaPssSignatureVerifies) {
+    // UseRsaPss: the SignerInfo carries id-RSASSA-PSS (1.2.840.113549.1.1.10,
+    // DER 06 09 2a 86 48 86 f7 0d 01 01 0a) and still verifies; a modified
+    // file does not.
+    const auto out = TmpPath("sig_pfx_pss");
+    {
+        Document doc{HelloWorldPdf()};
+        PdfFileSignature sig{doc, out};
+        Forms::PKCS7 cert{Pfx("signer_aes.p12"), "test"};
+        cert.UseRsaPss(true);
+        sig.Sign("Signature1", "Approved", "signer@example.com", "Prague", cert);
+        sig.Save();
+    }
+    const std::string bytes = ReadFile(out);
+    if (const char* keep = std::getenv("SIG_KEEP_DIR"))  // for an external check (openssl cms -verify)
+        WriteFile(std::string(keep) + "/pss_signed.pdf", bytes);
+    // /Contents is hex: look for the OID's hex form.
+    std::string lower;
+    for (char c : bytes) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    EXPECT_NE(lower.find("06092a864886f70d01010a"), std::string::npos);
+    {
+        Document doc{out};
+        PdfFileSignature reader{doc};
+        EXPECT_TRUE(reader.VerifySignature("Signature1"));
+    }
+    std::string tampered = bytes;
+    const auto at = tampered.find("Hello");
+    ASSERT_NE(at, std::string::npos);
+    tampered[at] = 'J';
+    const auto bad = TmpPath("sig_pfx_pss_bad");
+    WriteFile(bad, tampered);
+    Document doc{bad};
+    PdfFileSignature reader{doc};
+    EXPECT_FALSE(reader.VerifySignature("Signature1"));
+    std::filesystem::remove(out);
+    std::filesystem::remove(bad);
 }

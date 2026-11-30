@@ -1,5 +1,6 @@
 #include "pkcs7_sign.hpp"
 
+#include <random>
 #include <stdexcept>
 #include <string>
 
@@ -161,6 +162,64 @@ Bytes RsaSignSha256(const Bytes& message, const Signer& signer) {
     return s.ToBytesBE(k);
 }
 
+// MGF1 with SHA-256 (RFC 8017 B.2.1).
+Bytes Mgf1Sha256(const Bytes& seed, std::size_t len) {
+    Bytes out;
+    for (std::uint32_t counter = 0; out.size() < len; ++counter) {
+        Bytes block = seed;
+        for (int shift = 24; shift >= 0; shift -= 8)
+            block.push_back(static_cast<std::byte>((counter >> shift) & 0xFF));
+        Append(out, digest::Sha256(std::span<const std::byte>(block.data(), block.size())));
+    }
+    out.resize(len);
+    return out;
+}
+
+// RSASSA-PSS signature over SHA-256(message): EMSA-PSS-ENCODE (RFC 8017
+// §9.1.1) with a random 32-byte salt, then the private-key operation.
+Bytes RsaPssSignSha256(const Bytes& message, const Signer& signer) {
+    const auto n = bigint::BigUint::FromBytesBE(
+        std::span<const std::byte>(signer.modulus.data(), signer.modulus.size()));
+    const auto d = bigint::BigUint::FromBytesBE(
+        std::span<const std::byte>(signer.private_exponent.data(), signer.private_exponent.size()));
+    const std::size_t mod_bits = n.BitLength();
+    const std::size_t k = (mod_bits + 7) / 8;
+    const std::size_t em_bits = mod_bits - 1;
+    const std::size_t em_len = (em_bits + 7) / 8;
+    constexpr std::size_t h_len = 32, s_len = 32;
+    if (em_len < h_len + s_len + 2) throw std::runtime_error("foundation::pkcs7: modulus too small for PSS");
+
+    const Bytes m_hash = digest::Sha256(std::span<const std::byte>(message.data(), message.size()));
+    Bytes salt(s_len);
+    std::random_device rd;
+    for (auto& b : salt) b = static_cast<std::byte>(rd() & 0xFF);
+    Bytes m_prime(8, std::byte{0});
+    Append(m_prime, m_hash);
+    Append(m_prime, salt);
+    const Bytes h = digest::Sha256(std::span<const std::byte>(m_prime.data(), m_prime.size()));
+
+    Bytes db(em_len - s_len - h_len - 2, std::byte{0});
+    db.push_back(std::byte{0x01});
+    Append(db, salt);
+    const Bytes mask = Mgf1Sha256(h, db.size());
+    for (std::size_t i = 0; i < db.size(); ++i) db[i] ^= mask[i];
+    db[0] &= static_cast<std::byte>(0xFF >> (8 * em_len - em_bits));
+
+    Bytes em = db;
+    Append(em, h);
+    em.push_back(std::byte{0xBC});
+    const auto m = bigint::BigUint::FromBytesBE(std::span<const std::byte>(em.data(), em.size()));
+    return m.ModPow(d, n).ToBytesBE(k);
+}
+
+// id-RSASSA-PSS with RSASSA-PSS-params { sha256, mgf1(sha256), salt 32 }.
+Bytes AlgRsaPss() {
+    const Bytes hash_alg = AlgSha256();
+    const Bytes mgf = DerSeq(Concat({DerOid(FromHex("2a864886f70d010108")), hash_alg}));  // id-mgf1
+    const Bytes params = DerSeq(Concat({Tlv(0xA0, hash_alg), Tlv(0xA1, mgf), Tlv(0xA2, DerIntSmall(32))}));
+    return DerSeq(Concat({DerOid(FromHex("2a864886f70d01010a")), params}));
+}
+
 }  // namespace
 
 std::string BundledSignerName() { return "Aspose.PDF FOSS Test Signer"; }
@@ -228,7 +287,8 @@ Bytes SignDetached(std::span<const std::byte> content,
     const Bytes signature =
         curve ? ec::SignDigest(*curve, signer.ec_private,
                                crypto::HashOf(hash, signed_attrs_der), hash)
-              : RsaSignSha256(signed_attrs_der, signer);
+              : signer.rsa_pss ? RsaPssSignSha256(signed_attrs_der, signer)
+                               : RsaSignSha256(signed_attrs_der, signer);
 
     // SignerInfo.
     const Bytes sid = DerSeq(Concat({signer.issuer, signer.serial}));
@@ -237,7 +297,7 @@ Bytes SignDetached(std::span<const std::byte> content,
         sid,                                // issuerAndSerialNumber
         AlgDigest(hash),                    // digestAlgorithm
         Tlv(0xA0, attrs_concat),            // signedAttrs [0] IMPLICIT
-        curve ? AlgEcdsa(hash) : AlgRsa(),  // signatureAlgorithm
+        curve ? AlgEcdsa(hash) : signer.rsa_pss ? AlgRsaPss() : AlgRsa(),  // signatureAlgorithm
         DerOctet(signature),                // signature
     }));
 

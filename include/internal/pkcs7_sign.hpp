@@ -40,6 +40,9 @@ struct Signer {
     // An EC signer instead of RSA: namedCurve OID and the scalar d.
     std::string ec_curve_oid;
     std::vector<std::byte> ec_private;
+    // RSA keys: sign with RSASSA-PSS (SHA-256, MGF1-SHA-256, 32-byte salt)
+    // instead of PKCS#1 v1.5.
+    bool rsa_pss = false;
 };
 
 // The bundled test signer.
