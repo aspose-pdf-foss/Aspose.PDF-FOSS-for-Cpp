@@ -68,6 +68,12 @@ may change in any release.
 
 ### Fixed
 
+- `TextFragmentAbsorber` finds text drawn inside Form XObjects (`/Name Do`, nested, with the
+  form's `/Matrix` and `/Resources`), at its page position; fragment positions and sizes also
+  follow `cm`. Editing such a fragment rewrites the literal in the form's stream. Redaction and
+  marked-text extraction use the same scan.
+- Several `TextFragment::Text` edits of the same literal in one stream no longer hit the wrong
+  occurrence.
 - Images with a soft mask (`/SMask`) are composited with straight alpha. Their partly transparent
   pixels used to come out too light, because the colour was not weighted by the mask.
 - JPEG 2000 decoding is about 40% faster.

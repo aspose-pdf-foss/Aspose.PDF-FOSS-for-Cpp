@@ -13,6 +13,7 @@
 #include <aspose/pdf/forms/form.hpp>
 #include <aspose/pdf/forms/text_box_field.hpp>
 #include <aspose/pdf/text_absorber.hpp>
+#include <aspose/pdf/text_fragment_absorber.hpp>
 
 #include "flatten_test_support.hpp"
 
@@ -139,5 +140,67 @@ TEST(TextXObject, FlattenedFieldValueIsExtracted) {
         doc.Save(out);
     }
     EXPECT_NE(PageText(out).find("Burned"), std::string::npos);
+    std::filesystem::remove(out);
+}
+
+TEST(TextXObject, FragmentAbsorberFindsFormText) {
+    // The form (with /Matrix) is drawn twice, the second time scaled by 2:
+    // both drawings are found at their page positions and sizes.
+    const std::string path = TmpPath("xobj_fragments");
+    const std::string form = "BT /F1 10 Tf 5 5 Td (Inside) Tj ET";
+    WritePage(path,
+              "BT /F1 12 Tf 50 50 Td (Page) Tj ET "
+              "q 1 0 0 1 100 700 cm /X1 Do Q q 2 0 0 2 100 200 cm /X1 Do Q",
+              {{"X1", 6}},
+              {StreamDict("/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Matrix [1 0 0 1 10 0] "
+                          "/Resources << /Font << /F1 5 0 R >> >>",
+                          form)},
+              {{6, form}});
+    Document doc{path};
+    Text::TextFragmentAbsorber abs("Inside");
+    abs.Visit(doc.Pages()[1]);
+    auto& frags = abs.TextFragments();
+    ASSERT_EQ(frags.Count(), 2);
+    EXPECT_DOUBLE_EQ(frags[1].Position().XIndent(), 115.0);
+    EXPECT_DOUBLE_EQ(frags[1].Position().YIndent(), 705.0);
+    EXPECT_DOUBLE_EQ(frags[2].Position().XIndent(), 130.0);
+    EXPECT_DOUBLE_EQ(frags[2].Position().YIndent(), 210.0);
+    EXPECT_DOUBLE_EQ(frags[2].Rectangle().Height(), 20.0);
+
+    Text::TextFragmentAbsorber page_abs("Page");
+    page_abs.Visit(doc.Pages()[1]);
+    EXPECT_EQ(page_abs.TextFragments().Count(), 1);
+    std::filesystem::remove(path);
+}
+
+TEST(TextXObject, EditFormTextThroughFragments) {
+    // Editing both fragments of a twice-drawn form rewrites the one literal
+    // in the form stream once.
+    const std::string path = TmpPath("xobj_edit");
+    const std::string out = TmpPath("xobj_edit_out");
+    const std::string form = "BT /F1 10 Tf 0 0 Td (Old) Tj ( ) Tj (Old) Tj ET";
+    WritePage(path, "q 1 0 0 1 100 700 cm /X1 Do Q q 1 0 0 1 100 600 cm /X1 Do Q", {{"X1", 6}},
+              {StreamDict("/Type /XObject /Subtype /Form /BBox [0 0 200 20] "
+                          "/Resources << /Font << /F1 5 0 R >> >>",
+                          form)},
+              {{6, form}});
+    {
+        Document doc{path};
+        Text::TextFragmentAbsorber abs("Old");
+        abs.Visit(doc.Pages()[1]);
+        auto& frags = abs.TextFragments();
+        ASSERT_EQ(frags.Count(), 4);
+        for (int i = 1; i <= frags.Count(); ++i) frags[i].Text(i % 2 ? "One" : "Two");
+        doc.Save(out);
+    }
+    Document doc{out};
+    Text::TextFragmentAbsorber one("One"), two("Two"), old("Old");
+    one.Visit(doc.Pages()[1]);
+    two.Visit(doc.Pages()[1]);
+    old.Visit(doc.Pages()[1]);
+    EXPECT_EQ(one.TextFragments().Count(), 2);
+    EXPECT_EQ(two.TextFragments().Count(), 2);
+    EXPECT_EQ(old.TextFragments().Count(), 0);
+    std::filesystem::remove(path);
     std::filesystem::remove(out);
 }

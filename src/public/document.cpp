@@ -5924,53 +5924,79 @@ std::vector<Document::TextShow> Document::ScanTextShowsInternal(
                 : nullptr;
         if (page_dict == nullptr) continue;
 
-        std::vector<std::uint32_t> stream_ids;
-        for (const auto& kv : page_dict->entries) {
-            if (kv.first != "Contents") continue;
-            if (auto* r = std::get_if<foundation::objects::Ref>(&kv.second.v))
-                stream_ids.push_back(r->id);
-            else if (auto* a = std::get_if<foundation::objects::Array>(
-                         &kv.second.v))
-                for (const auto& it : a->items)
-                    if (auto* rr =
-                            std::get_if<foundation::objects::Ref>(&it.v))
-                        stream_ids.push_back(rr->id);
+        // Resolve a value to a dictionary (direct or through a reference).
+        auto as_dict = [&](const foundation::objects::Value* v)
+                -> const foundation::objects::Dict* {
+            if (v == nullptr) return nullptr;
+            if (const auto* d = std::get_if<foundation::objects::Dict>(&v->v)) return d;
+            if (const auto* r = std::get_if<foundation::objects::Ref>(&v->v)) {
+                const auto* o = FindPageObj(dump, r->id);
+                if (o == nullptr) return nullptr;
+                if (const auto* d = std::get_if<foundation::objects::Dict>(&o->value.v)) return d;
+                if (const auto* st = std::get_if<foundation::objects::Stream>(&o->value.v)) return &st->header;
+            }
+            return nullptr;
+        };
+        // The page's /Resources, inherited from an ancestor /Pages node
+        // when the page has none (§7.7.3.4).
+        const foundation::objects::Dict* page_resources = nullptr;
+        {
+            const foundation::objects::Dict* node = page_dict;
+            for (int hops = 0; node != nullptr && hops < 32; ++hops) {
+                if (const auto* rd = as_dict(DictGet(*node, "Resources"))) {
+                    page_resources = rd;
+                    break;
+                }
+                node = as_dict(DictGet(*node, "Parent"));
+            }
         }
 
-        for (std::uint32_t sid : stream_ids) {
-            const auto* obj = FindPageObj(dump, sid);
-            const auto* stream =
-                obj ? std::get_if<foundation::objects::Stream>(&obj->value.v)
-                    : nullptr;
-            if (stream == nullptr) continue;
+        // Walk one content stream: track the CTM (q/Q/cm), the text matrix,
+        // leading and font size, and emit a TextShow per string show. A
+        // `/name Do` of a Form XObject (§8.10) walks the form's stream with
+        // its /Matrix and /Resources (the caller's when it has none);
+        // `active` stops cycles. Occurrences of identical literals are
+        // counted per stream for write-back targeting.
+        std::set<std::uint32_t> active;
+        std::function<void(std::uint32_t, const foundation::objects::Stream&,
+                           const foundation::objects::Dict*, Mat, double, double, int)>
+            scan = [&](std::uint32_t sid, const foundation::objects::Stream& stream,
+                       const foundation::objects::Dict* resources, Mat ctm, double font_size,
+                       double leading, int depth) {
             std::vector<std::byte> decoded;
-            if (StreamIsFlate(stream->header)) {
+            if (StreamIsFlate(stream.header)) {
                 try {
-                    decoded = foundation::flate::Decode(stream->body);
+                    decoded = foundation::flate::Decode(stream.body);
                 } catch (const std::exception&) {
-                    continue;
+                    return;
                 }
             } else {
-                decoded.assign(stream->body.begin(), stream->body.end());
+                decoded.assign(stream.body.begin(), stream.body.end());
             }
-
             foundation::content_stream::Stream cs;
             try {
                 cs = foundation::content_stream::Parse(
-                    std::span<const std::byte>(decoded.data(),
-                                               decoded.size()));
+                    std::span<const std::byte>(decoded.data(), decoded.size()));
             } catch (const std::exception&) {
-                continue;
+                return;
             }
-
-            // Track text matrix (Tm/Tlm), leading, and font size; emit a
-            // TextShow per single-string Tj. Count occurrences of identical
-            // literals within this stream for write-back targeting.
             Mat tm, tlm;
-            double leading = 0.0, font_size = 0.0;
+            std::vector<Mat> ctm_stack;
             std::map<std::string, std::size_t> literal_seen;
             for (const auto& op : cs.operations) {
-                if (op.op == "BT") {
+                if (op.op == "q") {
+                    ctm_stack.push_back(ctm);
+                } else if (op.op == "Q") {
+                    if (!ctm_stack.empty()) {
+                        ctm = ctm_stack.back();
+                        ctm_stack.pop_back();
+                    }
+                } else if (op.op == "cm" && op.operands.size() >= 6) {
+                    ctm = MatMul(Mat{NumOperand(op.operands[0]), NumOperand(op.operands[1]),
+                                     NumOperand(op.operands[2]), NumOperand(op.operands[3]),
+                                     NumOperand(op.operands[4]), NumOperand(op.operands[5])},
+                                 ctm);
+                } else if (op.op == "BT") {
                     tm = Mat{};
                     tlm = Mat{};
                 } else if (op.op == "Tf" && op.operands.size() >= 2) {
@@ -5989,12 +6015,9 @@ std::vector<Document::TextShow> Document::ScanTextShowsInternal(
                                  tlm);
                     tm = tlm;
                 } else if (op.op == "Tm" && op.operands.size() >= 6) {
-                    tlm = Mat{NumOperand(op.operands[0]),
-                              NumOperand(op.operands[1]),
-                              NumOperand(op.operands[2]),
-                              NumOperand(op.operands[3]),
-                              NumOperand(op.operands[4]),
-                              NumOperand(op.operands[5])};
+                    tlm = Mat{NumOperand(op.operands[0]), NumOperand(op.operands[1]),
+                              NumOperand(op.operands[2]), NumOperand(op.operands[3]),
+                              NumOperand(op.operands[4]), NumOperand(op.operands[5])};
                     tm = tlm;
                 } else if (op.op == "T*") {
                     tlm = MatMul(Mat{1, 0, 0, 1, 0, -leading}, tlm);
@@ -6005,22 +6028,76 @@ std::vector<Document::TextShow> Document::ScanTextShowsInternal(
                         tlm = MatMul(Mat{1, 0, 0, 1, 0, -leading}, tlm);
                         tm = tlm;
                     }
-                    const auto* s = std::get_if<foundation::objects::String>(
+                    const auto* str = std::get_if<foundation::objects::String>(
                         op.op == "\"" && op.operands.size() >= 3
                             ? &op.operands[2].v
                             : &op.operands[0].v);
-                    if (s == nullptr) continue;
+                    if (str == nullptr) continue;
+                    // Page-space origin of the text: Tm then the CTM. The
+                    // size is scaled by any CTM scaling (forms drawn
+                    // smaller or larger); Tm scaling stays out, as before.
+                    const Mat trm = MatMul(tm, ctm);
+                    const double scale = std::sqrt(ctm.c * ctm.c + ctm.d * ctm.d);
                     TextShow show;
-                    show.text = LatinDecode(*s);
-                    show.x = tm.e;
-                    show.y = tm.f;
-                    show.font_size = font_size;
+                    show.text = LatinDecode(*str);
+                    show.x = trm.e;
+                    show.y = trm.f;
+                    show.font_size = font_size * (scale > 0 ? scale : 1.0);
                     show.leaf = lf;
                     show.stream_id = sid;
                     show.occurrence = literal_seen[show.text]++;
                     out.push_back(std::move(show));
+                } else if (op.op == "Do" && !op.operands.empty() && depth < 16 && resources != nullptr) {
+                    const auto* name = std::get_if<std::string>(&op.operands[0].v);
+                    const auto* xobjects = name ? as_dict(DictGet(*resources, "XObject")) : nullptr;
+                    const auto* xv = xobjects ? DictGet(*xobjects, *name) : nullptr;
+                    const auto* xr = xv ? std::get_if<foundation::objects::Ref>(&xv->v) : nullptr;
+                    if (xr == nullptr || active.count(xr->id)) continue;
+                    const auto* xo = FindPageObj(dump, xr->id);
+                    const auto* xs = xo ? std::get_if<foundation::objects::Stream>(&xo->value.v) : nullptr;
+                    if (xs == nullptr) continue;
+                    const auto* sub = DictGet(xs->header, "Subtype");
+                    const auto* subn = sub ? std::get_if<std::string>(&sub->v) : nullptr;
+                    if (subn == nullptr || *subn != "Form") continue;
+                    Mat m;
+                    if (const auto* mv = DictGet(xs->header, "Matrix")) {
+                        if (const auto* ma = std::get_if<foundation::objects::Array>(&mv->v);
+                                ma != nullptr && ma->items.size() == 6)
+                            m = Mat{NumOperand(ma->items[0]), NumOperand(ma->items[1]),
+                                    NumOperand(ma->items[2]), NumOperand(ma->items[3]),
+                                    NumOperand(ma->items[4]), NumOperand(ma->items[5])};
+                    }
+                    const auto* form_res = as_dict(DictGet(xs->header, "Resources"));
+                    active.insert(xr->id);
+                    scan(xr->id, *xs, form_res ? form_res : resources, MatMul(m, ctm), font_size,
+                         leading, depth + 1);
+                    active.erase(xr->id);
                 }
             }
+        };
+
+        std::vector<std::uint32_t> stream_ids;
+        for (const auto& kv : page_dict->entries) {
+            if (kv.first != "Contents") continue;
+            if (auto* r = std::get_if<foundation::objects::Ref>(&kv.second.v))
+                stream_ids.push_back(r->id);
+            else if (auto* a = std::get_if<foundation::objects::Array>(
+                         &kv.second.v))
+                for (const auto& it : a->items)
+                    if (auto* rr =
+                            std::get_if<foundation::objects::Ref>(&it.v))
+                        stream_ids.push_back(rr->id);
+        }
+        // The page's content streams form one stream (§7.8.2): the CTM and
+        // text state carry from one to the next only through q/Q balance,
+        // which well-formed files keep, so each starts from identity.
+        for (std::uint32_t sid : stream_ids) {
+            const auto* obj = FindPageObj(dump, sid);
+            const auto* stream =
+                obj ? std::get_if<foundation::objects::Stream>(&obj->value.v)
+                    : nullptr;
+            if (stream == nullptr) continue;
+            scan(sid, *stream, page_resources, Mat{}, 0.0, 0.0, 0);
         }
     }
     return out;
@@ -6255,8 +6332,20 @@ std::vector<std::byte> Document::AppendTextEditsUpdate(
     }
 
     // Group edits by stream.
+    // A Form XObject drawn more than once yields one fragment per drawing
+    // for the same literal; edits naming the same literal collapse into
+    // the latest, so each stream literal is replaced once.
     std::map<std::uint32_t, std::vector<const TextEdit*>> by_stream;
-    for (const auto& e : pending_text_edits_) by_stream[e.stream_id].push_back(&e);
+    for (const auto& e : pending_text_edits_) {
+        auto& list = by_stream[e.stream_id];
+        bool replaced = false;
+        for (auto& prev : list)
+            if (prev->occurrence == e.occurrence && prev->old_literal == e.old_literal) {
+                prev = &e;
+                replaced = true;
+            }
+        if (!replaced) list.push_back(&e);
+    }
 
     std::vector<std::vector<std::byte>> bodies;
     std::vector<foundation::pdf_writer_incremental::DirtyObject> dirty;
@@ -6279,7 +6368,11 @@ std::vector<std::byte> Document::AppendTextEditsUpdate(
         }
 
         // Apply each edit: replace the occurrence-th `(old_literal)` with
-        // `(new_literal)`.
+        // `(new_literal)`. Later occurrences go first so a replacement does
+        // not shift the count for the edits after it.
+        std::stable_sort(edits.begin(), edits.end(), [](const TextEdit* x, const TextEdit* y) {
+            return x->occurrence > y->occurrence;
+        });
         bool changed = false;
         for (const TextEdit* e : edits) {
             const std::string needle = "(" + e->old_literal + ")";
