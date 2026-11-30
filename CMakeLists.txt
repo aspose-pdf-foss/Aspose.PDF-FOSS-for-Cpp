@@ -241,6 +241,7 @@ set(ASPOSE_PDF_FOSS_SOURCES
   src/internal/asciihex.cpp
   src/internal/ascii85.cpp
   src/internal/runlength.cpp
+  src/internal/shading.cpp
   src/internal/tiff_decoder.cpp
   src/internal/tiff_encoder.cpp
   src/internal/bmp_decoder.cpp

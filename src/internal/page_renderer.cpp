@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -40,6 +41,7 @@
 #include "flate.hpp"
 #include "lzw.hpp"
 #include "runlength.hpp"
+#include "shading.hpp"
 #include "glyph_rasterizer.hpp"
 #include "image_compositor.hpp"
 #include "jbig2.hpp"
@@ -138,6 +140,21 @@ std::optional<foundation::colorspace::ColorRgb> NumericColor(
                          AsNumber(a[2]), AsNumber(a[3]));
     }
     return std::nullopt;
+}
+
+// sc/scn operands converted through a selected colour space; nullopt
+// when there is none or the operands are not its numeric components.
+std::optional<foundation::colorspace::ColorRgb> ColourFromSpace(
+        const std::shared_ptr<const foundation::shading::ColorSpace>& cs,
+        const std::vector<Value>& a) {
+    if (!cs || a.empty()) return std::nullopt;
+    std::vector<double> comps;
+    for (const auto& v : a) {
+        if (!std::holds_alternative<std::int64_t>(v.v) && !std::holds_alternative<double>(v.v)) break;
+        comps.push_back(AsNumber(v));
+    }
+    if (static_cast<int>(comps.size()) != cs->Components()) return std::nullopt;
+    return cs->ToRgb(comps);
 }
 
 // Decode a /Contents stream's body — supports raw (no /Filter)
@@ -1926,18 +1943,12 @@ struct Gstate {
     // device-colour setter (rg/g/k) clears pattern mode.
     bool fill_is_pattern = false;
     std::string fill_pattern;
-    // Non-stroking /Separation colour space (§8.6.6.4): set by
-    // `cs <name>` resolving to a [/Separation name alt tintTransform]
-    // array. When set, `scn <tint>` evaluates the 1-input tint transform
-    // into the alternate space → RGB instead of treating the operand as
-    // a device colour (without it a `0.3 scn` spot colour reads as
-    // DeviceGray 0.3 — a grey banner instead of the PANTONE colour).
-    // null = a plain device space; cleared by rg/g/k or a device cs.
-    // `*_tint` points into the (render-stable) Dump.
-    const Value* fill_sep_tint = nullptr;
-    std::string fill_sep_alt;          // alternate-space family name
-    const Value* stroke_sep_tint = nullptr;
-    std::string stroke_sep_alt;
+    // Colour spaces selected by `cs` / `CS` (§8.6): sc/scn/SC/SCN operands
+    // are converted through them (Separation and DeviceN tint transforms,
+    // Indexed, Lab, ICCBased, ...). null = choose a device space by the
+    // operand count; cleared by rg/g/k and their stroking forms.
+    std::shared_ptr<const foundation::shading::ColorSpace> fill_cs;
+    std::shared_ptr<const foundation::shading::ColorSpace> stroke_cs;
     // Line dash pattern (§8.4.3.6), in user-space units. Empty =
     // solid. Set by the `d [array] phase` operator; snapshotted by
     // /q /Q like the rest of the graphics state.
@@ -1955,6 +1966,14 @@ struct Gstate {
     // W/W* intersect the current path's bbox into it.
     bool has_clip = false;
     foundation::rasterizer::ClipRect clip{};
+    // The clipping paths themselves, for operators that honour their
+    // exact shape (`sh`).
+    struct ClipPath {
+        Path path;
+        Matrix ctm;
+        FillRule rule;
+    };
+    std::vector<ClipPath> clip_paths;
 };
 
 // Subpath cursor — tracks the current point + subpath origin
@@ -2573,363 +2592,71 @@ std::vector<double> ReadDoubleArray(const Dump& dump, const Value* v) {
     return out;
 }
 
-// Evaluate a PDF function (PDF §7.10) at scalar input `t`, returning
-// the output component vector. Supports FunctionType 2 (exponential
-// interpolation) and 3 (stitching), plus an array-of-functions (each
-// scalar-valued, concatenated). Other types (0 sampled, 4 PostScript)
-// return empty — callers treat that as "no colour".
-std::vector<double> EvalPdfFunction(const Dump& dump, const Value& fv,
-                                    double t, int depth) {
-    if (depth > 8) return {};
-    const auto* r = Resolve(dump, fv);
-    if (!r) return {};
-    if (const auto* arr = std::get_if<
-            foundation::objects::Array>(&r->v)) {
-        std::vector<double> out;
-        for (const auto& it : arr->items) {
-            auto c = EvalPdfFunction(dump, it, t, depth + 1);
-            for (double v : c) out.push_back(v);
-        }
-        return out;
-    }
-    const foundation::objects::Dict* d = nullptr;
-    if (const auto* st = std::get_if<
-            foundation::objects::Stream>(&r->v)) {
-        d = &st->header;
-    } else {
-        d = std::get_if<foundation::objects::Dict>(&r->v);
-    }
-    if (!d) return {};
-
-    const auto domain = ReadDoubleArray(dump, DictGet(*d, "Domain"));
-    double d0 = 0.0, d1 = 1.0;
-    if (domain.size() >= 2) { d0 = domain[0]; d1 = domain[1]; }
-    if (t < std::min(d0, d1)) t = std::min(d0, d1);
-    if (t > std::max(d0, d1)) t = std::max(d0, d1);
-
-    const int ftype = static_cast<int>(
-        DictNumber(dump, *d, "FunctionType", -1.0));
-    if (ftype == 2) {
-        auto c0 = ReadDoubleArray(dump, DictGet(*d, "C0"));
-        auto c1 = ReadDoubleArray(dump, DictGet(*d, "C1"));
-        if (c0.empty()) c0 = {0.0};
-        if (c1.empty()) c1 = {1.0};
-        const double n = DictNumber(dump, *d, "N", 1.0);
-        const double s = (d1 != d0) ? (t - d0) / (d1 - d0) : 0.0;
-        const double sn = std::pow(s < 0.0 ? 0.0 : s, n);
-        const std::size_t m = std::max(c0.size(), c1.size());
-        std::vector<double> out(m, 0.0);
-        for (std::size_t i = 0; i < m; ++i) {
-            const double a = i < c0.size() ? c0[i] : 0.0;
-            const double b = i < c1.size() ? c1[i] : 0.0;
-            out[i] = a + sn * (b - a);
-        }
-        return out;
-    }
-    if (ftype == 3) {
-        const auto* funcs_v = DictGet(*d, "Functions");
-        const auto* fr = funcs_v ? Resolve(dump, *funcs_v) : nullptr;
-        const auto* farr = fr ? std::get_if<
-            foundation::objects::Array>(&fr->v) : nullptr;
-        if (!farr || farr->items.empty()) return {};
-        const auto bounds = ReadDoubleArray(dump, DictGet(*d, "Bounds"));
-        const auto encode = ReadDoubleArray(dump, DictGet(*d, "Encode"));
-        int k = 0;
-        const int kmax = static_cast<int>(farr->items.size()) - 1;
-        while (k < static_cast<int>(bounds.size()) && k < kmax
-               && t >= bounds[k]) {
-            ++k;
-        }
-        const double lo = (k == 0) ? d0 : bounds[k - 1];
-        const double hi = (k >= static_cast<int>(bounds.size()))
-            ? d1 : bounds[k];
-        double e0 = 0.0, e1 = 1.0;
-        if (2 * k + 1 < static_cast<int>(encode.size())) {
-            e0 = encode[2 * k]; e1 = encode[2 * k + 1];
-        }
-        const double tt = (hi != lo)
-            ? e0 + (t - lo) * (e1 - e0) / (hi - lo) : e0;
-        return EvalPdfFunction(dump, farr->items[k], tt, depth + 1);
-    }
-    return {};
+// Access to the document for foundation::shading.
+foundation::shading::Context ShadingContext(std::span<const std::byte> pdf_bytes, const Dump& dump) {
+    foundation::shading::Context ctx;
+    ctx.resolve = [&dump](const Value& v) { return Resolve(dump, v); };
+    ctx.decode = [pdf_bytes](const foundation::objects::Stream& st) { return DecodeStream(pdf_bytes, st); };
+    return ctx;
 }
 
-// Map a shading colour-component vector to sRGB via the shading's
-// /ColorSpace (DeviceRGB / DeviceGray / DeviceCMYK supported).
-foundation::colorspace::ColorRgb ShadingComponentsToRgb(
-        const Dump& dump, const foundation::objects::Dict& sh,
-        const std::vector<double>& c) {
-    std::string csn = "DeviceRGB";
-    if (const auto* csv = DictGet(sh, "ColorSpace")) {
-        if (const auto* cr = Resolve(dump, *csv)) {
-            if (const auto* nm = std::get_if<std::string>(&cr->v)) {
-                csn = *nm;
-            }
-        }
-    }
-    if ((csn == "DeviceGray" || csn == "G") && c.size() >= 1) {
-        return {c[0], c[0], c[0]};
-    }
-    if ((csn == "DeviceCMYK" || csn == "CMYK") && c.size() >= 4) {
-        return CmykToRgb(c[0], c[1], c[2], c[3]);
-    }
-    if (c.size() >= 3) return {c[0], c[1], c[2]};
-    if (c.size() == 1) return {c[0], c[0], c[0]};
-    return {0.0, 0.0, 0.0};
-}
-
-// Map a component vector to sRGB given an alternate-space FAMILY name
-// (DeviceGray / DeviceRGB / DeviceCMYK) — the tail conversion for a
-// /Separation or /DeviceN tint transform's output.
-foundation::colorspace::ColorRgb AltComponentsToRgb(
-        const std::string& family, const std::vector<double>& c) {
-    if ((family == "DeviceCMYK" || family == "CMYK") && c.size() >= 4)
-        return CmykToRgb(c[0], c[1], c[2], c[3]);
-    if ((family == "DeviceGray" || family == "G") && !c.empty())
-        return {c[0], c[0], c[0]};
-    if (c.size() >= 3) return {c[0], c[1], c[2]};
-    if (c.size() == 1) return {c[0], c[0], c[0]};
-    return {0.0, 0.0, 0.0};
-}
-
-// Resolve /Resources/ColorSpace/<name> to a /Separation (or single-input
-// /DeviceN) descriptor: the tint-transform function value + the
-// alternate-space family name. Returns {nullptr, ""} for anything else
-// (the caller then treats the space as a plain device space). Only
-// 1-input Separations are handled here; multi-input /DeviceN keeps the
-// device fallback.
-struct SeparationCs {
-    const Value* tint = nullptr;
-    std::string alt;
-};
-SeparationCs ResolveSeparationCs(
-        const Dump& dump,
-        const foundation::objects::Dict* resources,
-        const std::string& name) {
-    SeparationCs out;
-    if (!resources) return out;
-    const auto* csd_v = DictGet(*resources, "ColorSpace");
-    const auto* csd_r = csd_v ? Resolve(dump, *csd_v) : nullptr;
-    const auto* csd = csd_r ? std::get_if<
-        foundation::objects::Dict>(&csd_r->v) : nullptr;
-    if (!csd) return out;
-    const auto* entry = DictGet(*csd, name);
-    const auto* er = entry ? Resolve(dump, *entry) : nullptr;
-    const auto* arr = er ? std::get_if<
-        foundation::objects::Array>(&er->v) : nullptr;
-    if (!arr || arr->items.size() < 4) return out;
-    const auto* fam = std::get_if<std::string>(&arr->items[0].v);
-    if (!fam || (*fam != "Separation" && *fam != "DeviceN")) return out;
-    // /DeviceN with >1 colorant has a multi-input tint transform that the
-    // 1-input EvalPdfFunction can't drive; leave it to the device fallback.
-    if (*fam == "DeviceN") {
-        const auto* nr = Resolve(dump, arr->items[1]);
-        const auto* names = nr ? std::get_if<
-            foundation::objects::Array>(&nr->v) : nullptr;
-        if (names && names->items.size() != 1) return out;
-    }
-    // Alternate space (item 2): a device name, or an array (e.g. ICCBased
-    // → device by /N).
-    const auto* alt_r = Resolve(dump, arr->items[2]);
-    if (alt_r) {
-        if (const auto* an = std::get_if<std::string>(&alt_r->v)) {
-            out.alt = *an;
-        } else if (const auto* aa = std::get_if<
-                       foundation::objects::Array>(&alt_r->v)) {
-            if (!aa->items.empty()) {
-                const auto* afam = std::get_if<std::string>(
-                    &aa->items[0].v);
-                if (afam && *afam == "ICCBased" && aa->items.size() >= 2) {
-                    if (const auto* sr = Resolve(dump, aa->items[1])) {
-                        if (const auto* st = std::get_if<
-                                foundation::objects::Stream>(&sr->v)) {
-                            const int n = static_cast<int>(
-                                DictNumber(dump, st->header, "N", 0));
-                            out.alt = (n == 1) ? "DeviceGray"
-                                    : (n == 4) ? "DeviceCMYK" : "DeviceRGB";
-                        }
-                    }
+// A colour-space operand of cs/CS: a device family name, or a name
+// looked up in /Resources/ColorSpace (§8.6.3).
+std::shared_ptr<const foundation::shading::ColorSpace> LoadNamedColorSpace(
+        std::span<const std::byte> pdf_bytes, const Dump& dump,
+        const foundation::objects::Dict* resources, const std::string& name) {
+    const auto ctx = ShadingContext(pdf_bytes, dump);
+    if (resources) {
+        if (const auto* csd_v = DictGet(*resources, "ColorSpace")) {
+            const auto* csd_r = Resolve(dump, *csd_v);
+            const auto* csd = csd_r ? std::get_if<foundation::objects::Dict>(&csd_r->v) : nullptr;
+            if (csd) {
+                if (const auto* entry = DictGet(*csd, name)) {
+                    return foundation::shading::ColorSpace::Load(ctx, *entry);
                 }
             }
         }
     }
-    out.tint = &arr->items[3];
-    return out;
+    return foundation::shading::ColorSpace::Load(ctx, Value(name));
 }
 
-// A ShadingType 3 (radial / two-circle) shading prepared for fast
-// per-pixel evaluation. The gradient colour depends only on the 1-D
-// parameter s in [0,1], so the PDF colour function is sampled ONCE
-// into a fixed-size ramp at build time; the per-pixel hot path then
-// solves the two-circle quadratic and interpolates the ramp instead
-// of re-evaluating the function (and re-allocating its component
-// vectors) for every covered pixel — the difference between an 86 s
-// render and a sub-second one on shading-heavy pages. PDF §8.7.4.5.4.
-constexpr int kShadingRampN = 256;
-
-struct RadialShading {
-    bool valid = false;
-    bool axial = false;  // ShadingType 2: x0,y0 -> x0+dcx,y0+dcy (no radii)
-    double x0 = 0.0, y0 = 0.0, r0 = 0.0;
-    double dcx = 0.0, dcy = 0.0, dr = 0.0;     // (x1,y1,r1) - (x0,y0,r0)
-    bool ext0 = false, ext1 = false;
-    std::array<foundation::colorspace::ColorRgb, kShadingRampN> ramp{};
-};
-
-// Read Coords/Domain/Extend/Function and bake the colour ramp once.
-RadialShading BuildRadialShading(const Dump& dump,
-                                 const foundation::objects::Dict& sh) {
-    RadialShading rs;
-    const auto co = ReadDoubleArray(dump, DictGet(sh, "Coords"));
-    rs.axial = DictNumber(dump, sh, "ShadingType", 0.0) == 2.0;
-    if (rs.axial) {
-        if (co.size() < 4) return rs;
-        rs.x0 = co[0]; rs.y0 = co[1];
-        rs.dcx = co[2] - co[0]; rs.dcy = co[3] - co[1];
-        if (rs.dcx * rs.dcx + rs.dcy * rs.dcy < 1e-12) return rs;
-    } else {
-        if (co.size() < 6) return rs;
-        rs.x0 = co[0]; rs.y0 = co[1]; rs.r0 = co[2];
-        const double x1 = co[3], y1 = co[4], r1 = co[5];
-        rs.dcx = x1 - rs.x0; rs.dcy = y1 - rs.y0; rs.dr = r1 - rs.r0;
+// Coverage of the clipping paths in `clip_paths` over `bounds`, row-major
+// (1 everywhere when there are none) — the exact clip shape (§8.5.4).
+std::vector<float> ClipCoverage(
+        const std::vector<Gstate::ClipPath>& clip_paths,
+        const foundation::rasterizer::ClipRect& bounds) {
+    const std::uint32_t w = static_cast<std::uint32_t>(std::max(0, bounds.x1 - bounds.x0));
+    const std::uint32_t h = static_cast<std::uint32_t>(std::max(0, bounds.y1 - bounds.y0));
+    std::vector<float> cov(static_cast<std::size_t>(w) * h, 1.0f);
+    for (const auto& cp : clip_paths) {
+        Raster mask;
+        mask.width = w;
+        mask.height = h;
+        mask.pixels.assign(static_cast<std::size_t>(w) * h * 4u, 0u);
+        const Matrix ctm = Compose(cp.ctm, foundation::transform::Translate(
+            -static_cast<double>(bounds.x0), -static_cast<double>(bounds.y0)));
+        foundation::rasterizer::Fill(mask, cp.path, ctm,
+                                     foundation::colorspace::ColorRgb{1.0, 1.0, 1.0}, 1.0, cp.rule);
+        for (std::size_t i = 0; i < cov.size(); ++i) cov[i] *= mask.pixels[i * 4 + 3] / 255.0f;
     }
-    const auto dom = ReadDoubleArray(dump, DictGet(sh, "Domain"));
-    const double t0 = dom.size() >= 2 ? dom[0] : 0.0;
-    const double t1 = dom.size() >= 2 ? dom[1] : 1.0;
-    if (const auto* ev = DictGet(sh, "Extend")) {
-        if (const auto* er = Resolve(dump, *ev)) {
-            if (const auto* ea = std::get_if<
-                    foundation::objects::Array>(&er->v)) {
-                if (ea->items.size() >= 2) {
-                    if (const auto* b = std::get_if<bool>(
-                            &ea->items[0].v)) rs.ext0 = *b;
-                    if (const auto* b = std::get_if<bool>(
-                            &ea->items[1].v)) rs.ext1 = *b;
-                }
-            }
-        }
-    }
-    const auto* func = DictGet(sh, "Function");
-    if (!func) return rs;
-    for (int k = 0; k < kShadingRampN; ++k) {
-        const double s = static_cast<double>(k) / (kShadingRampN - 1);
-        const double tparam = t0 + s * (t1 - t0);
-        const auto comps = EvalPdfFunction(dump, *func, tparam, 0);
-        if (comps.empty()) return rs;   // unsupported function -> invalid
-        rs.ramp[k] = ShadingComponentsToRgb(dump, sh, comps);
-    }
-    rs.valid = true;
-    return rs;
+    return cov;
 }
 
-// Evaluate the prepared radial shading at (px, py) in shading space.
-// Returns false when the point is not covered (outside both circles
-// with /Extend false). Equivalent geometry to evaluating the function
-// directly; only the colour lookup is ramp-interpolated.
-bool SampleRadialShading(const RadialShading& rs, double px, double py,
-                         foundation::colorspace::ColorRgb& out) {
-    const double pxr = px - rs.x0, pyr = py - rs.y0;
-    if (rs.axial) {
-        // Axial: project onto the axis, t = ((p - p0) . d) / |d|^2.
-        double t = (pxr * rs.dcx + pyr * rs.dcy) /
-                   (rs.dcx * rs.dcx + rs.dcy * rs.dcy);
-        if (t < 0.0) {
-            if (!rs.ext0) return false;
-            t = 0.0;
-        } else if (t > 1.0) {
-            if (!rs.ext1) return false;
-            t = 1.0;
-        }
-        const double f = t * (kShadingRampN - 1);
-        int lo = static_cast<int>(f);
-        if (lo > kShadingRampN - 1) lo = kShadingRampN - 1;
-        const int hi = lo < kShadingRampN - 1 ? lo + 1 : lo;
-        const double frac = f - lo;
-        const auto& A = rs.ramp[lo];
-        const auto& B = rs.ramp[hi];
-        out.r = A.r + (B.r - A.r) * frac;
-        out.g = A.g + (B.g - A.g) * frac;
-        out.b = A.b + (B.b - A.b) * frac;
-        return true;
-    }
-    const double a = rs.dcx * rs.dcx + rs.dcy * rs.dcy - rs.dr * rs.dr;
-    const double b = -2.0 * (pxr * rs.dcx + pyr * rs.dcy + rs.r0 * rs.dr);
-    const double c = pxr * pxr + pyr * pyr - rs.r0 * rs.r0;
-
-    // Collect candidate s values (largest first).
-    double cand[2];
-    int ncand = 0;
-    if (std::abs(a) < 1e-9) {
-        if (std::abs(b) > 1e-12) cand[ncand++] = -c / b;
-    } else {
-        const double disc = b * b - 4.0 * a * c;
-        if (disc >= 0.0) {
-            const double sq = std::sqrt(disc);
-            const double s1 = (-b + sq) / (2.0 * a);
-            const double s2 = (-b - sq) / (2.0 * a);
-            cand[0] = std::max(s1, s2);
-            cand[1] = std::min(s1, s2);
-            ncand = 2;
-        }
-    }
-    for (int i = 0; i < ncand; ++i) {
-        const double s = cand[i];
-        if (rs.r0 + s * rs.dr < 0.0) continue;  // negative radius
-        double s_eff;
-        if (s >= 0.0 && s <= 1.0) s_eff = s;
-        else if (s > 1.0 && rs.ext1) s_eff = 1.0;
-        else if (s < 0.0 && rs.ext0) s_eff = 0.0;
-        else continue;                          // outside, no extend
-        // Interpolate between adjacent ramp entries.
-        const double f = s_eff * (kShadingRampN - 1);
-        int lo = static_cast<int>(f);
-        if (lo < 0) lo = 0;
-        if (lo > kShadingRampN - 1) lo = kShadingRampN - 1;
-        const int hi = lo < kShadingRampN - 1 ? lo + 1 : lo;
-        const double frac = f - lo;
-        const auto& A = rs.ramp[lo];
-        const auto& B = rs.ramp[hi];
-        out.r = A.r + (B.r - A.r) * frac;
-        out.g = A.g + (B.g - A.g) * frac;
-        out.b = A.b + (B.b - A.b) * frac;
-        return true;
-    }
-    return false;
-}
-
-// Fill `path` with a PatternType 2 (shading) pattern: evaluate the
-// shading colour per pixel inside the path's coverage mask. ShadingType 2
-// (axial) and 3 (radial) are supported; other shading types leave the
-// path unpainted.
+// Fill `path` with a PatternType 2 (shading) pattern (§8.7.3.3): the
+// shading, in the pattern's space (its /Matrix on the page's default CTM),
+// painted through the path's coverage, its /Background where the shading
+// leaves gaps. Every shading type (1-7) is supported; an unsupported or
+// broken shading leaves the path unpainted.
 void FillWithShadingPattern(
         Raster& dst, const Path& path, const Matrix& path_ctm,
         FillRule rule, const foundation::objects::Dict& pat_dict,
-        const Matrix& page_ctm, const Dump& dump, double alpha = 1.0,
+        const Matrix& page_ctm, std::span<const std::byte> pdf_bytes,
+        const Dump& dump, double alpha = 1.0,
         const foundation::rasterizer::ClipRect* clip = nullptr) {
     if (dst.width == 0 || dst.height == 0) return;
     const auto* shv = DictGet(pat_dict, "Shading");
-    const auto* shr = shv ? Resolve(dump, *shv) : nullptr;
-    if (!shr) return;
-    const foundation::objects::Dict* sd = nullptr;
-    if (const auto* st = std::get_if<
-            foundation::objects::Stream>(&shr->v)) {
-        sd = &st->header;
-    } else {
-        sd = std::get_if<foundation::objects::Dict>(&shr->v);
-    }
-    if (!sd) return;
-    const double shading_type = DictNumber(dump, *sd, "ShadingType", 0.0);
-    if (shading_type != 2.0 && shading_type != 3.0) {
-        return;  // only axial (2) and radial (3) supported
-    }
+    if (!shv) return;
     const Matrix sh_ctm = Compose(ReadMatrix(dump, pat_dict), page_ctm);
-    const auto sh_inv = foundation::transform::Inverse(sh_ctm);
-    if (!sh_inv) return;
-
-    // Bake the gradient colour ramp ONCE (not per pixel). Bail before
-    // touching the raster if the shading's function is unsupported.
-    const RadialShading shading = BuildRadialShading(dump, *sd);
-    if (!shading.valid) return;
 
     // Device bbox of the path, clamped to the raster.
     double dminx = 1e30, dminy = 1e30, dmaxx = -1e30, dmaxy = -1e30;
@@ -2938,83 +2665,45 @@ void FillWithShadingPattern(
                           seg.kind == SegmentKind::Line) ? 1
                        : (seg.kind == SegmentKind::Rect) ? 2 : 0;
         for (int k = 0; k < npts; ++k) {
-            const auto p = foundation::transform::Apply(
-                path_ctm, seg.pts[k]);
+            const auto p = foundation::transform::Apply(path_ctm, seg.pts[k]);
             dminx = std::min(dminx, p.x); dmaxx = std::max(dmaxx, p.x);
             dminy = std::min(dminy, p.y); dmaxy = std::max(dmaxy, p.y);
         }
     }
     if (dminx > dmaxx) return;
-    auto clampu = [](double v, std::uint32_t hi) -> std::uint32_t {
-        if (v < 0.0) return 0;
-        if (v >= static_cast<double>(hi)) return hi;
-        return static_cast<std::uint32_t>(v);
-    };
-    const std::uint32_t bx0 = clampu(std::floor(dminx), dst.width);
-    const std::uint32_t bx1 = clampu(std::ceil(dmaxx), dst.width);
-    const std::uint32_t by0 = clampu(std::floor(dminy), dst.height);
-    const std::uint32_t by1 = clampu(std::ceil(dmaxy), dst.height);
-    if (bx1 <= bx0 || by1 <= by0) return;
-    const std::uint32_t mw = bx1 - bx0, mh = by1 - by0;
+    foundation::rasterizer::ClipRect box{
+        std::max(0, static_cast<std::int32_t>(std::floor(dminx))),
+        std::max(0, static_cast<std::int32_t>(std::floor(dminy))),
+        std::min(static_cast<std::int32_t>(dst.width), static_cast<std::int32_t>(std::ceil(dmaxx))),
+        std::min(static_cast<std::int32_t>(dst.height), static_cast<std::int32_t>(std::ceil(dmaxy)))};
+    if (box.x1 <= box.x0 || box.y1 <= box.y0) return;
+    const std::uint32_t mw = static_cast<std::uint32_t>(box.x1 - box.x0);
+    const std::uint32_t mh = static_cast<std::uint32_t>(box.y1 - box.y0);
 
-    // Path coverage mask, sized to the path bbox (not the whole page);
-    // its alpha channel is the clip weight. Drawn in bbox-local device
-    // coords via an INTEGER translate of path_ctm, so coverage is
-    // byte-identical to a full-page mask while skipping a full-page
-    // allocate+zero on every shading fill.
+    // Path coverage mask over the bbox.
     Raster mask;
     mask.width = mw;
     mask.height = mh;
     mask.pixels.assign(static_cast<std::size_t>(mw) * mh * 4u, 0u);
     const Matrix mask_ctm = Compose(
-        path_ctm,
-        foundation::transform::Translate(-static_cast<double>(bx0),
-                                         -static_cast<double>(by0)));
-    foundation::rasterizer::Fill(
-        mask, path, mask_ctm,
-        foundation::colorspace::ColorRgb{1.0, 1.0, 1.0}, 1.0, rule);
+        path_ctm, foundation::transform::Translate(-static_cast<double>(box.x0), -static_cast<double>(box.y0)));
+    foundation::rasterizer::Fill(mask, path, mask_ctm,
+                                 foundation::colorspace::ColorRgb{1.0, 1.0, 1.0}, 1.0, rule);
 
-    // Read range = bbox intersected with the active clip rect.
-    std::uint32_t x0 = bx0, x1 = bx1, y0 = by0, y1 = by1;
+    foundation::rasterizer::ClipRect bounds = box;
     if (clip != nullptr) {
-        x0 = std::max(x0, clampu(clip->x0, dst.width));
-        x1 = std::min(x1, clampu(clip->x1, dst.width));
-        y0 = std::max(y0, clampu(clip->y0, dst.height));
-        y1 = std::min(y1, clampu(clip->y1, dst.height));
+        bounds.x0 = std::max(bounds.x0, clip->x0);
+        bounds.y0 = std::max(bounds.y0, clip->y0);
+        bounds.x1 = std::min(bounds.x1, clip->x1);
+        bounds.y1 = std::min(bounds.y1, clip->y1);
     }
-
-    for (std::uint32_t py = y0; py < y1; ++py) {
-        for (std::uint32_t px = x0; px < x1; ++px) {
-            const std::size_t idx =
-                (static_cast<std::size_t>(py) * dst.width + px) * 4u;
-            const std::size_t midx =
-                (static_cast<std::size_t>(py - by0) * mw
-                 + (px - bx0)) * 4u;
-            const double clip = mask.pixels[midx + 3] / 255.0;
-            if (clip <= 0.0) continue;
-            const auto sp = foundation::transform::Apply(
-                *sh_inv,
-                foundation::transform::Point{px + 0.5, py + 0.5});
-            foundation::colorspace::ColorRgb rgb;
-            if (!SampleRadialShading(shading, sp.x, sp.y, rgb)) {
-                continue;
-            }
-            // Constant alpha (§11.6.4.4) scales the source coverage:
-            // the effective src-over weight is clip × ca.
-            const double eff = clip * alpha;
-            if (eff <= 0.0) continue;
-            const double inv = 1.0 - eff;
-            dst.pixels[idx + 0] = foundation::colorspace::Quantize(
-                rgb.r * eff + dst.pixels[idx + 0] / 255.0 * inv);
-            dst.pixels[idx + 1] = foundation::colorspace::Quantize(
-                rgb.g * eff + dst.pixels[idx + 1] / 255.0 * inv);
-            dst.pixels[idx + 2] = foundation::colorspace::Quantize(
-                rgb.b * eff + dst.pixels[idx + 2] / 255.0 * inv);
-            const double da = dst.pixels[idx + 3] / 255.0;
-            dst.pixels[idx + 3] = foundation::colorspace::Quantize(
-                eff + da * inv);
-        }
-    }
+    const auto coverage = [&](std::uint32_t x, std::uint32_t y) -> double {
+        const std::size_t i = (static_cast<std::size_t>(y - static_cast<std::uint32_t>(box.y0)) * mw +
+                               (x - static_cast<std::uint32_t>(box.x0))) * 4u;
+        return mask.pixels[i + 3] / 255.0;
+    };
+    foundation::shading::Paint(ShadingContext(pdf_bytes, dump), *shv, dst, sh_ctm, bounds, coverage, alpha,
+                               /*use_background=*/true);
 }
 
 // Fill `path` (in current-user space via `path_ctm`) with a
@@ -3045,7 +2734,7 @@ void FillWithPattern(
     if (ptype == 2.0) {
         // Shading pattern — evaluate the gradient per pixel.
         FillWithShadingPattern(dst, path, path_ctm, rule, *pdict,
-                               page_ctm, dump, alpha, clip);
+                               page_ctm, pdf_bytes, dump, alpha, clip);
         return;
     }
     // Tiling patterns (PatternType 1) below. PaintType 2 (uncoloured)
@@ -3339,6 +3028,7 @@ void RenderContentImpl(
     // (commonly `n`). reset_path() — called by every painting op —
     // intersects the path's device bbox into the gstate clip first.
     bool pending_clip = false;
+    FillRule pending_clip_rule = FillRule::NonZero;
 
     // Active clip as a rasterizer::ClipRect pointer (nullptr = none),
     // for threading into the pixel-writing primitives.
@@ -3376,6 +3066,7 @@ void RenderContentImpl(
                 state.clip = nc;
                 state.has_clip = true;
             }
+            state.clip_paths.push_back({current, state.ctm, pending_clip_rule});
             // A degenerate (empty) clip path leaves the clip unchanged.
         }
         current.segments.clear();
@@ -3482,85 +3173,64 @@ void RenderContentImpl(
                 std::clamp(AsNumber(a[1]), 0.0, 1.0),
                 std::clamp(AsNumber(a[2]), 0.0, 1.0)};
             state.fill_is_pattern = false;
-            state.fill_sep_tint = nullptr;
+            state.fill_cs = nullptr;
         } else if (name == "RG" && a.size() == 3) {
             state.stroke_color = foundation::colorspace::ColorRgb{
                 std::clamp(AsNumber(a[0]), 0.0, 1.0),
                 std::clamp(AsNumber(a[1]), 0.0, 1.0),
                 std::clamp(AsNumber(a[2]), 0.0, 1.0)};
-            state.stroke_sep_tint = nullptr;
+            state.stroke_cs = nullptr;
         } else if (name == "g" && a.size() == 1) {
             const double k = std::clamp(AsNumber(a[0]),
                                         0.0, 1.0);
             state.fill_color =
                 foundation::colorspace::ColorRgb{k, k, k};
             state.fill_is_pattern = false;
-            state.fill_sep_tint = nullptr;
+            state.fill_cs = nullptr;
         } else if (name == "G" && a.size() == 1) {
             const double k = std::clamp(AsNumber(a[0]),
                                         0.0, 1.0);
             state.stroke_color =
                 foundation::colorspace::ColorRgb{k, k, k};
-            state.stroke_sep_tint = nullptr;
+            state.stroke_cs = nullptr;
         } else if (name == "k" && a.size() == 4) {
             state.fill_color = CmykToRgb(
                 AsNumber(a[0]), AsNumber(a[1]),
                 AsNumber(a[2]), AsNumber(a[3]));
             state.fill_is_pattern = false;
-            state.fill_sep_tint = nullptr;
+            state.fill_cs = nullptr;
         } else if (name == "K" && a.size() == 4) {
             state.stroke_color = CmykToRgb(
                 AsNumber(a[0]), AsNumber(a[1]),
                 AsNumber(a[2]), AsNumber(a[3]));
-            state.stroke_sep_tint = nullptr;
+            state.stroke_cs = nullptr;
         } else if (name == "cs" && a.size() == 1) {
-            // Non-stroking colour space. Track /Pattern and (single-input)
-            // /Separation; other spaces leave the current fill colour and
-            // clear any prior pattern / separation selection.
+            // Non-stroking colour space (§8.6.8). /Pattern selects pattern
+            // fills; any other space converts the scn operands.
             const auto* nm = std::get_if<std::string>(&a[0].v);
             state.fill_is_pattern = (nm && *nm == "Pattern");
             state.fill_pattern.clear();
-            const auto sep = nm ? ResolveSeparationCs(dump, resources, *nm)
-                                : SeparationCs{};
-            state.fill_sep_tint = sep.tint;
-            state.fill_sep_alt = sep.alt;
+            state.fill_cs = (nm && !state.fill_is_pattern)
+                ? LoadNamedColorSpace(pdf_bytes, dump, resources, *nm) : nullptr;
         } else if (name == "CS" && a.size() == 1) {
             const auto* nm = std::get_if<std::string>(&a[0].v);
-            const auto sep = nm ? ResolveSeparationCs(dump, resources, *nm)
-                                : SeparationCs{};
-            state.stroke_sep_tint = sep.tint;
-            state.stroke_sep_alt = sep.alt;
+            state.stroke_cs = nm ? LoadNamedColorSpace(pdf_bytes, dump, resources, *nm) : nullptr;
         } else if (name == "scn" || name == "sc") {
-            // /Pattern: last operand = pattern resource name. /Separation:
-            // the numeric tint drives the tint transform → alternate space
-            // → RGB (§8.6.6.4). Otherwise device colour by operand count
-            // (1 → Gray, 3 → RGB, 4 → CMYK).
+            // /Pattern: last operand = pattern resource name. Otherwise the
+            // operands go through the selected colour space, or — with
+            // none — a device space chosen by their count.
             if (state.fill_is_pattern && !a.empty()
                     && std::get_if<std::string>(&a.back().v)) {
                 state.fill_pattern =
                     *std::get_if<std::string>(&a.back().v);
-            } else if (state.fill_sep_tint && !a.empty()) {
-                const auto comps = EvalPdfFunction(
-                    dump, *state.fill_sep_tint, AsNumber(a[0]), 0);
-                if (!comps.empty()) {
-                    state.fill_color = AltComponentsToRgb(
-                        state.fill_sep_alt, comps);
-                } else if (auto rgb = NumericColor(a)) {
-                    state.fill_color = *rgb;
-                }
+            } else if (auto c = ColourFromSpace(state.fill_cs, a)) {
+                state.fill_color = *c;
             } else if (auto rgb = NumericColor(a)) {
                 state.fill_color = *rgb;
             }
         } else if (name == "SCN" || name == "SC") {
-            if (state.stroke_sep_tint && !a.empty()) {
-                const auto comps = EvalPdfFunction(
-                    dump, *state.stroke_sep_tint, AsNumber(a[0]), 0);
-                if (!comps.empty()) {
-                    state.stroke_color = AltComponentsToRgb(
-                        state.stroke_sep_alt, comps);
-                } else if (auto rgb = NumericColor(a)) {
-                    state.stroke_color = *rgb;
-                }
+            if (auto c = ColourFromSpace(state.stroke_cs, a)) {
+                state.stroke_color = *c;
             } else if (auto rgb = NumericColor(a)) {
                 state.stroke_color = *rgb;
             }
@@ -3690,6 +3360,36 @@ void RenderContentImpl(
             // differ only in winding rule; for a bbox clip that is
             // immaterial.
             pending_clip = true;
+            pending_clip_rule = (name == "W*") ? FillRule::EvenOdd : FillRule::NonZero;
+        }
+        // `sh` (§8.7.4.2): paint a shading over the current clip, in user
+        // space.
+        else if (name == "sh" && a.size() == 1) {
+            const auto* nm = std::get_if<std::string>(&a[0].v);
+            const auto* shd_v = (nm && resources) ? DictGet(*resources, "Shading") : nullptr;
+            const auto* shd_r = shd_v ? Resolve(dump, *shd_v) : nullptr;
+            const auto* shd = shd_r ? std::get_if<foundation::objects::Dict>(&shd_r->v) : nullptr;
+            const auto* sh = shd ? DictGet(*shd, *nm) : nullptr;
+            if (sh) {
+                foundation::rasterizer::ClipRect bounds{0, 0, static_cast<std::int32_t>(dst.width),
+                                                       static_cast<std::int32_t>(dst.height)};
+                if (state.has_clip) {
+                    bounds.x0 = std::max(bounds.x0, state.clip.x0);
+                    bounds.y0 = std::max(bounds.y0, state.clip.y0);
+                    bounds.x1 = std::min(bounds.x1, state.clip.x1);
+                    bounds.y1 = std::min(bounds.y1, state.clip.y1);
+                }
+                if (bounds.x1 > bounds.x0 && bounds.y1 > bounds.y0) {
+                    const auto cov = ClipCoverage(state.clip_paths, bounds);
+                    const std::uint32_t bw = static_cast<std::uint32_t>(bounds.x1 - bounds.x0);
+                    const auto coverage = [&](std::uint32_t x, std::uint32_t y) -> double {
+                        return cov[static_cast<std::size_t>(y - static_cast<std::uint32_t>(bounds.y0)) * bw +
+                                   (x - static_cast<std::uint32_t>(bounds.x0))];
+                    };
+                    foundation::shading::Paint(ShadingContext(pdf_bytes, dump), *sh, dst, state.ctm, bounds,
+                                               coverage, state.fill_alpha, /*use_background=*/false);
+                }
+            }
         }
 
         // ----- Text operators -----

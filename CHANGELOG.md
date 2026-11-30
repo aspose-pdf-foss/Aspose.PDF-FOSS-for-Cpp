@@ -42,6 +42,14 @@ may change in any release.
   ExpertSubset charsets; they used to fail to load.
 - OpenType font programs (`/FontFile3 /Subtype /OpenType`), with CFF or TrueType outlines. Their
   text used to fall back to a Standard 14 substitute.
+- Every smooth shading type renders: function-based (1), axial (2), radial (3), free-form and
+  lattice Gouraud meshes (4, 5) and Coons and tensor-product patch meshes (6, 7), with sampled,
+  exponential, stitching and PostScript-calculator functions of any number of inputs, `/BBox`
+  and pattern `/Background`. The `sh` operator paints a shading inside the exact clipping path.
+  Shading types 1 and 4-7, the `sh` operator, and sampled or calculator functions used to draw
+  nothing.
+- Fill and stroke colours set with `sc`/`scn` honour DeviceN (any number of colorants), Indexed,
+  Lab and ICCBased colour spaces as well as Separation.
 
 ### Fixed
 
