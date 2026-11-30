@@ -12,6 +12,8 @@
 #include <map>
 #include <span>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace foundation::xmp {
 
@@ -28,9 +30,26 @@ namespace foundation::xmp {
 // public Metadata wrapper populate its prefix registry so
 // a subsequent save round-trips custom namespaces without
 // falling back to the built-in DefaultNamespaceUris.
+// A property value with its RDF shape (ISO 16684-1 §7): simple text, an
+// array (rdf:Seq / rdf:Bag / rdf:Alt, items in document order, each item a
+// value itself) or a structure (rdf:parseType="Resource", a nested
+// rdf:Description, or the attribute shorthand) of named fields.
+struct Value {
+    enum class Kind { Text, Seq, Bag, Alt, Struct };
+    Kind kind = Kind::Text;
+    std::string text;                                   // Text
+    std::vector<Value> items;                           // Seq / Bag / Alt
+    std::vector<std::string> langs;                     // Alt: xml:lang per item
+    // Struct: field keys ("prefix:name") and their values, in order.
+    std::vector<std::string> field_names;
+    std::vector<Value> field_values;
+};
+
 struct Properties {
     std::map<std::string, std::string> entries;
     std::map<std::string, std::string> namespace_uris;
+    // The same properties with their shape kept.
+    std::map<std::string, Value> typed;
 };
 
 Properties Parse(std::span<const std::byte> input);

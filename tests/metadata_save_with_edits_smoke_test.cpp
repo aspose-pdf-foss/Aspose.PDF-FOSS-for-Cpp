@@ -87,7 +87,7 @@ TEST(MetadataSaveWithEditsSmoke, SaveEmitsMetadataStream) {
     doc.Save(out.string());
     auto bytes = ReadAllBytes(out);
     EXPECT_TRUE(ContainsBytes(bytes,
-        "<dc:title>Saved Title</dc:title>"));
+        "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Saved Title</rdf:li></rdf:Alt></dc:title>"));
     EXPECT_TRUE(ContainsBytes(bytes,
         "xmlns:dc=\"http://purl.org/dc/elements/1.1/\""));
     std::filesystem::remove(out);
@@ -161,6 +161,6 @@ TEST(MetadataSaveWithEditsSmoke, XmlSpecialCharsEscaped) {
     doc.Save(out.string());
     auto bytes = ReadAllBytes(out);
     EXPECT_TRUE(ContainsBytes(bytes,
-        "<dc:title>A &amp; B &lt;test&gt;</dc:title>"));
+        "<rdf:li xml:lang=\"x-default\">A &amp; B &lt;test&gt;</rdf:li>"));
     std::filesystem::remove(out);
 }

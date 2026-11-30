@@ -495,6 +495,136 @@ std::string ExtractPropertyValue(
     return out;
 }
 
+// ---- typed values -----------------------------------------------------------
+
+// "prefix:name" key of a qualified name, resolved through the packet's
+// namespace declarations (canonical prefix for well-known URIs).
+std::string TypedKey(std::string_view qname, const std::map<std::string, std::string>& uris) {
+    auto [prefix, local] = SplitQname(qname);
+    auto it = uris.find(std::string(prefix));
+    if (it == uris.end()) return {};
+    auto canon = CanonicalPrefixForUri(it->second);
+    return std::string(canon.empty() ? prefix : canon) + ":" + std::string(local);
+}
+
+bool IsRdf(std::string_view qname, std::string_view local_match,
+           const std::map<std::string, std::string>& uris) {
+    auto [prefix, local] = SplitQname(qname);
+    if (local != local_match) return false;
+    auto it = uris.find(std::string(prefix));
+    return it != uris.end() && it->second == kRdfNs;
+}
+
+// Attributes that carry property values (not xmlns, rdf:*, xml:*).
+bool IsValueAttribute(const std::string& name, const std::map<std::string, std::string>& uris) {
+    if (name == "xmlns" || name.starts_with("xmlns:")) return false;
+    auto [prefix, local] = SplitQname(name);
+    if (prefix == "xml") return false;
+    auto it = uris.find(std::string(prefix));
+    return it == uris.end() || it->second != kRdfNs;
+}
+
+// Direct child elements of nodes[start] (start, end) pairs.
+std::vector<std::pair<std::size_t, std::size_t>> ChildElements(const std::vector<Node>& nodes,
+                                                               std::size_t start, std::size_t end) {
+    std::vector<std::pair<std::size_t, std::size_t>> out;
+    if (nodes[start].self_closing) return out;
+    for (std::size_t i = start + 1; i < end; ++i) {
+        if (nodes[i].kind != NodeKind::Element) continue;
+        const std::size_t e = FindMatchingEnd(nodes, i);
+        out.emplace_back(i, e);
+        i = e;
+    }
+    return out;
+}
+
+Value TypedValue(const std::vector<Node>& nodes, std::size_t start, std::size_t end,
+                 const std::map<std::string, std::string>& uris, int depth);
+
+// Fields of a structure: value attributes of `nodes[start]`, then its
+// child elements.
+void StructFields(const std::vector<Node>& nodes, std::size_t start, std::size_t end,
+                  const std::map<std::string, std::string>& uris, int depth, Value& out) {
+    for (const auto& a : nodes[start].attrs) {
+        if (!IsValueAttribute(a.name, uris)) continue;
+        std::string key = TypedKey(a.name, uris);
+        if (key.empty()) continue;
+        Value f;
+        f.text = a.value;
+        out.field_names.push_back(std::move(key));
+        out.field_values.push_back(std::move(f));
+    }
+    for (const auto& [cs, ce] : ChildElements(nodes, start, end)) {
+        std::string key = TypedKey(nodes[cs].name, uris);
+        if (key.empty()) continue;
+        out.field_names.push_back(std::move(key));
+        out.field_values.push_back(TypedValue(nodes, cs, ce, uris, depth + 1));
+    }
+}
+
+// The value of a property element or an rdf:li (nodes[start..end]).
+Value TypedValue(const std::vector<Node>& nodes, std::size_t start, std::size_t end,
+                 const std::map<std::string, std::string>& uris, int depth) {
+    Value v;
+    if (depth > 32) return v;
+    const Node& el = nodes[start];
+    for (const auto& a : el.attrs) {
+        auto [prefix, local] = SplitQname(a.name);
+        auto it = uris.find(std::string(prefix));
+        if (local == "parseType" && it != uris.end() && it->second == kRdfNs && a.value == "Resource") {
+            v.kind = Value::Kind::Struct;
+            for (const auto& [cs, ce] : ChildElements(nodes, start, end)) {
+                std::string key = TypedKey(nodes[cs].name, uris);
+                if (key.empty()) continue;
+                v.field_names.push_back(std::move(key));
+                v.field_values.push_back(TypedValue(nodes, cs, ce, uris, depth + 1));
+            }
+            return v;
+        }
+        if (local == "resource" && it != uris.end() && it->second == kRdfNs) {
+            v.text = a.value;  // a URI value
+            return v;
+        }
+    }
+    const auto children = ChildElements(nodes, start, end);
+    for (const auto& [cs, ce] : children) {
+        const std::string& name = nodes[cs].name;
+        const bool seq = IsRdf(name, "Seq", uris), bag = IsRdf(name, "Bag", uris), alt = IsRdf(name, "Alt", uris);
+        if (seq || bag || alt) {
+            v.kind = seq ? Value::Kind::Seq : bag ? Value::Kind::Bag : Value::Kind::Alt;
+            for (const auto& [ls, le] : ChildElements(nodes, cs, ce)) {
+                if (!IsRdf(nodes[ls].name, "li", uris)) continue;
+                std::string lang;
+                for (const auto& a : nodes[ls].attrs)
+                    if (a.name == "xml:lang") lang = a.value;
+                v.items.push_back(TypedValue(nodes, ls, le, uris, depth + 1));
+                v.langs.push_back(std::move(lang));
+            }
+            return v;
+        }
+        if (IsRdf(name, "Description", uris)) {
+            v.kind = Value::Kind::Struct;
+            StructFields(nodes, cs, ce, uris, depth, v);
+            return v;
+        }
+    }
+    bool has_value_attrs = false;
+    for (const auto& a : el.attrs) has_value_attrs = has_value_attrs || IsValueAttribute(a.name, uris);
+    if (!children.empty() || (has_value_attrs && el.self_closing)) {
+        v.kind = Value::Kind::Struct;
+        StructFields(nodes, start, end, uris, depth, v);
+        return v;
+    }
+    int d = 0;
+    for (std::size_t i = start + 1; i < end; ++i) {
+        const Node& n = nodes[i];
+        if (n.kind == NodeKind::Element && !n.self_closing) ++d;
+        else if (n.kind == NodeKind::EndElement) --d;
+        if (d == 0 && n.kind == NodeKind::Text) v.text += n.text;
+    }
+    return v;
+}
+
 }  // namespace
 
 Properties Parse(std::span<const std::byte> input) {
@@ -556,7 +686,12 @@ Properties Parse(std::span<const std::byte> input) {
                     if (a.name == "xmlns" || a.name.starts_with("xmlns:")) continue;
                     if (a.name.starts_with("rdf:")) continue;
                     std::string key = QnameToKey(a.name, ns);
-                    if (!key.empty()) props.entries[key] = a.value;
+                    if (!key.empty()) {
+                        props.entries[key] = a.value;
+                        Value tv;
+                        tv.text = a.value;
+                        props.typed[key] = std::move(tv);
+                    }
                 }
 
                 if (!n.self_closing) {
@@ -573,6 +708,8 @@ Properties Parse(std::span<const std::byte> input) {
                                     std::string val = ExtractPropertyValue(
                                         nodes, j, prop_end, ns);
                                     props.entries[key] = val;
+                                    props.typed[key] = TypedValue(
+                                        nodes, j, prop_end, props.namespace_uris, 0);
                                 }
                                 if (!m.self_closing) {
                                     ns.Pop();

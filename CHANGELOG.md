@@ -60,6 +60,14 @@ may change in any release.
   object streams) is decrypted with the key recovered at open and the document is rebuilt as one
   plaintext revision, so `Save` writes an unencrypted file. It used to only clear the
   `IsEncrypted` flag.
+- XMP metadata keeps its structure. Values read from a packet are typed: `rdf:Seq`/`rdf:Bag`
+  properties are `XmpValue` arrays, structures (`rdf:parseType="Resource"`, a nested
+  `rdf:Description` or the attribute shorthand) are `IsStructure()` values with
+  `ToStructure()`/`Field(name)`, and arrays of structures (`xmpMM:History`) are arrays of them.
+  New `XmpValue` shapes: structure, named value (`IsNamedValue`/`ToNamedValue`) and named values
+  (`XmpValue::NamedValues`, `IsNamedValues`/`ToNamedValues`). Save writes arrays as `rdf:Seq` or
+  `rdf:Bag`, structures with `rdf:parseType="Resource"`, and language-alternative properties
+  (`dc:title`, `dc:description`, `dc:rights`) as `rdf:Alt` with an `x-default` item.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 

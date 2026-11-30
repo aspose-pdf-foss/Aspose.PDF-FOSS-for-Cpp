@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -55,7 +56,63 @@ std::string XmlAttrEscape(const std::string& text) {
     return replaced;
 }
 
+// Properties whose XMP schema type is a language alternative, an ordered or
+// an unordered array: a plain value set through the API is written in that
+// form.
+bool IsAltProperty(const std::string& key) {
+    return key == "dc:title" || key == "dc:description" || key == "dc:rights" ||
+           key == "xmpRights:UsageTerms";
+}
+bool IsBagProperty(const std::string& key) {
+    return key == "dc:subject" || key == "dc:contributor" || key == "dc:publisher" ||
+           key == "dc:relation" || key == "dc:type" || key == "dc:language";
+}
+
+std::string PrefixOf(const std::string& key) {
+    const auto colon = key.find(':');
+    if (colon == std::string::npos || colon == 0) {
+        throw std::runtime_error(
+            "Metadata key '" + key + "' is missing a "
+            "namespace prefix (expected 'prefix:local-name')");
+    }
+    return key.substr(0, colon);
+}
+
 }  // namespace
+
+// A parsed XMP value with its shape.
+XmpValue Metadata::FromTyped(const foundation::xmp::Value& t) {
+    using K = foundation::xmp::Value::Kind;
+    switch (t.kind) {
+        case K::Text:
+            return XmpValue(t.text);
+        case K::Alt: {
+            // The x-default alternative (or the first) as a string.
+            std::string text;
+            for (std::size_t i = 0; i < t.items.size(); ++i)
+                if (t.langs[i] == "x-default") text = t.items[i].text;
+            if (text.empty() && !t.items.empty()) text = t.items.front().text;
+            XmpValue v(text);
+            v.container_ = XmpValue::Container::Alt;
+            return v;
+        }
+        case K::Seq:
+        case K::Bag: {
+            std::vector<XmpValue> items;
+            for (const auto& it : t.items) items.push_back(FromTyped(it));
+            XmpValue v(std::move(items));
+            v.container_ = t.kind == K::Bag ? XmpValue::Container::Bag : XmpValue::Container::Seq;
+            return v;
+        }
+        case K::Struct: {
+            std::vector<std::pair<std::string, XmpValue>> fields;
+            for (std::size_t i = 0; i < t.field_names.size(); ++i)
+                fields.emplace_back(t.field_names[i], FromTyped(t.field_values[i]));
+            return XmpValue(std::move(fields));
+        }
+    }
+    return XmpValue(t.text);
+}
 
 Metadata::Metadata() = default;
 
@@ -63,7 +120,8 @@ Metadata::Metadata(std::span<const std::byte> xmpPacket) {
     if (xmpPacket.empty()) return;
     auto props = foundation::xmp::Parse(xmpPacket);
     for (auto& [key, value] : props.entries) {
-        entries_.emplace(key, XmpValue(value));
+        auto t = props.typed.find(key);
+        entries_.emplace(key, t != props.typed.end() ? FromTyped(t->second) : XmpValue(value));
     }
     // Hydrate the prefix → URI registry from the parsed packet
     // so a subsequent save round-trips custom namespaces without
@@ -187,22 +245,76 @@ int Metadata::Count() const noexcept {
 // prefix must resolve to a URI via the per-instance registry
 // or the built-in DefaultNamespaceUris fallback. Unknown
 // prefixes throw.
+// One property element: text, a language alternative, an rdf:Seq / Bag /
+// Alt array, or a structure (rdf:parseType="Resource"), recursively.
+void Metadata::WriteProperty(std::string& sb, const std::string& key, const XmpValue& val, int indent) {
+    using K = XmpValue::Kind;
+    using C = XmpValue::Container;
+    const std::string pad(static_cast<std::size_t>(indent), ' ');
+    auto open_close = [&](const std::string& body_open, const std::string& body, const std::string& body_close) {
+        sb += pad + "<" + key + body_open + ">" + body + body_close + "</" + key + ">\n";
+    };
+    switch (val.kind_) {
+        case K::String:
+        case K::Integer:
+        case K::Double:
+            if (val.kind_ == K::String && (val.container_ == C::Alt ||
+                                           (val.container_ == C::Default && IsAltProperty(key)))) {
+                open_close("", "<rdf:Alt><rdf:li xml:lang=\"x-default\">" + XmlTextEscape(val.ToStringValue()) +
+                                   "</rdf:li></rdf:Alt>", "");
+            } else {
+                open_close("", XmlTextEscape(val.ToStringValue()), "");
+            }
+            return;
+        case K::Array: {
+            const char* type = val.container_ == C::Bag || (val.container_ == C::Default && IsBagProperty(key))
+                                   ? "rdf:Bag"
+                                   : val.container_ == C::Alt ? "rdf:Alt" : "rdf:Seq";
+            sb += pad + "<" + key + ">\n" + pad + " <" + type + ">\n";
+            for (const auto& item : val.array_) {
+                if (item.kind_ == K::Structure || item.kind_ == K::NamedValues || item.kind_ == K::NamedValue) {
+                    sb += pad + "  <rdf:li rdf:parseType=\"Resource\">\n";
+                    if (item.kind_ == K::NamedValue) WriteProperty(sb, item.str_, item.array_.front(), indent + 3);
+                    for (const auto& [k, f] : item.fields_) WriteProperty(sb, k, f, indent + 3);
+                    sb += pad + "  </rdf:li>\n";
+                } else if (item.kind_ == K::Array) {
+                    sb += pad + "  <rdf:li><rdf:Seq>";
+                    for (const auto& sub : item.array_)
+                        sb += "<rdf:li>" + XmlTextEscape(sub.ToStringValue()) + "</rdf:li>";
+                    sb += "</rdf:Seq></rdf:li>\n";
+                } else {
+                    sb += pad + "  <rdf:li>" + XmlTextEscape(item.ToStringValue()) + "</rdf:li>\n";
+                }
+            }
+            sb += pad + " </" + type + ">\n" + pad + "</" + key + ">\n";
+            return;
+        }
+        case K::Structure:
+        case K::NamedValues:
+        case K::NamedValue:
+            sb += pad + "<" + key + " rdf:parseType=\"Resource\">\n";
+            if (val.kind_ == K::NamedValue) WriteProperty(sb, val.str_, val.array_.front(), indent + 1);
+            for (const auto& [k, f] : val.fields_) WriteProperty(sb, k, f, indent + 1);
+            sb += pad + "</" + key + ">\n";
+            return;
+    }
+}
+
 std::vector<std::byte> Metadata::ToXmpPacket() const {
     std::vector<std::string> prefixes_used;
     {
         std::map<std::string, int> seen;
-        for (const auto& [key, _val] : entries_) {
-            auto colon = key.find(':');
-            if (colon == std::string::npos || colon == 0) {
-                throw std::runtime_error(
-                    "Metadata key '" + key + "' is missing a "
-                    "namespace prefix (expected 'prefix:local-name')");
-            }
-            std::string prefix = key.substr(0, colon);
-            if (seen.emplace(prefix, 0).second) {
-                prefixes_used.push_back(prefix);
-            }
-        }
+        std::function<void(const std::string&, const XmpValue&)> collect =
+            [&](const std::string& key, const XmpValue& val) {
+                std::string prefix = PrefixOf(key);
+                if (seen.emplace(prefix, 0).second) prefixes_used.push_back(prefix);
+                for (const auto& item : val.array_) {
+                    if (val.kind_ == XmpValue::Kind::NamedValue) collect(val.str_, item);
+                    else for (const auto& [k, f] : item.fields_) collect(k, f);
+                }
+                for (const auto& [k, f] : val.fields_) collect(k, f);
+            };
+        for (const auto& [key, val] : entries_) collect(key, val);
     }
     std::vector<std::pair<std::string, std::string>> prefix_uris;
     for (const auto& prefix : prefixes_used) {
@@ -237,15 +349,7 @@ std::vector<std::byte> Metadata::ToXmpPacket() const {
         sb += "\"";
     }
     sb += ">\n";
-    for (const auto& [key, val] : entries_) {
-        sb += "   <";
-        sb += key;
-        sb += ">";
-        sb += XmlTextEscape(val.ToString());
-        sb += "</";
-        sb += key;
-        sb += ">\n";
-    }
+    for (const auto& [key, val] : entries_) WriteProperty(sb, key, val, 3);
     sb += "  </rdf:Description>\n";
     sb += " </rdf:RDF>\n";
     sb += "</x:xmpmeta>\n";

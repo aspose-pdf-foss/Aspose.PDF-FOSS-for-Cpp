@@ -25,6 +25,10 @@
 #include <string>
 #include <vector>
 
+namespace foundation::xmp {
+struct Value;
+}
+
 namespace Aspose::Pdf {
 
 class Metadata {
@@ -73,6 +77,8 @@ private:
     bool Dirty() const noexcept { return dirty_; }
     void ClearDirty() noexcept { dirty_ = false; }
     std::vector<std::byte> ToXmpPacket() const;
+    static XmpValue FromTyped(const foundation::xmp::Value& t);
+    static void WriteProperty(std::string& sb, const std::string& key, const XmpValue& val, int indent);
 
     std::map<std::string, XmpValue> entries_;
     std::map<std::string, std::string> prefix_to_uri_;
