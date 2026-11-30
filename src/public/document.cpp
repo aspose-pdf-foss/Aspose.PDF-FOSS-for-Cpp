@@ -1,4 +1,5 @@
 #include <aspose/pdf/document.hpp>
+#include <aspose/pdf/security/validation_options.hpp>
 #include <aspose/pdf/annotations/annotation.hpp>
 #include <aspose/pdf/annotations/annotation_collection.hpp>
 #include <aspose/pdf/annotations/annotation_type.hpp>
@@ -13006,6 +13007,125 @@ Document::SignatureCheck Document::VerifySignatureInternal(
         return check;
     }
     return check;
+}
+
+namespace {
+
+// Certificates from a PEM (every BEGIN CERTIFICATE block) or DER file.
+std::vector<foundation::der::Certificate> LoadCertificates(const std::string& path) {
+    std::vector<foundation::der::Certificate> out;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("Aspose::Pdf: cannot read certificate file " + path);
+    const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto parse = [&](const std::vector<std::byte>& der) {
+        try {
+            out.push_back(foundation::der::ParseCertificate(der));
+        } catch (const std::exception&) {
+        }
+    };
+    const std::string begin = "-----BEGIN CERTIFICATE-----", end = "-----END CERTIFICATE-----";
+    std::size_t at = data.find(begin);
+    if (at == std::string::npos) {
+        parse(std::vector<std::byte>(reinterpret_cast<const std::byte*>(data.data()),
+                                     reinterpret_cast<const std::byte*>(data.data()) + data.size()));
+        return out;
+    }
+    while (at != std::string::npos) {
+        const std::size_t stop = data.find(end, at);
+        if (stop == std::string::npos) break;
+        std::vector<std::byte> der;
+        std::uint32_t acc = 0;
+        int bits = 0;
+        for (std::size_t i = at + begin.size(); i < stop; ++i) {
+            const char c = data[i];
+            int v = -1;
+            if (c >= 'A' && c <= 'Z') v = c - 'A';
+            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+            else if (c == '+') v = 62;
+            else if (c == '/') v = 63;
+            if (v < 0) continue;
+            acc = (acc << 6) | static_cast<std::uint32_t>(v);
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                der.push_back(static_cast<std::byte>((acc >> bits) & 0xFF));
+            }
+        }
+        parse(der);
+        at = data.find(begin, stop);
+    }
+    return out;
+}
+
+// Current UTC time as "YYYYMMDDHHMMSS".
+std::string NowUtc14() {
+    const std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#if defined(_WIN32)
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char buf[16];
+    std::strftime(buf, sizeof buf, "%Y%m%d%H%M%S", &tm);
+    return buf;
+}
+
+}  // namespace
+
+bool Document::ValidateSignatureInternal(const std::string& field_name,
+                                         const Aspose::Pdf::Security::ValidationOptions& options,
+                                         Aspose::Pdf::Security::ValidationResult& result) const {
+    using Aspose::Pdf::Security::ValidationMode;
+    using Aspose::Pdf::Security::ValidationStatus;
+    const SignatureCheck check = VerifySignatureInternal(field_name);
+    if (!check.found || !check.has_value || !check.valid) {
+        result.Status(ValidationStatus::Invalid);
+        result.Message(!check.found       ? "no signature field named " + field_name
+                       : !check.has_value ? std::string("the signature field is not signed")
+                                          : check.error);
+        return false;
+    }
+    if (options.Mode() == ValidationMode::None || !options.CheckCertificateChain()) {
+        result.Status(ValidationStatus::Valid);
+        result.Message("the signature verifies; the certificate chain was not checked");
+        return true;
+    }
+    // The signer certificate, the CMS's other certificates and its
+    // signing time.
+    std::vector<std::byte> cms;
+    for (const auto& s : ReadSignaturesInternal())
+        if (s.field_name == field_name) cms = s.contents;
+    const auto info = foundation::pkcs7::ReadCms(cms);
+    const foundation::der::Certificate* signer = nullptr;
+    for (const auto& c : info.certificates)
+        if (signer == nullptr && c.subject_cn == check.signer_name) signer = &c;
+    if (signer == nullptr) {
+        result.Status(ValidationStatus::Invalid);
+        result.Message("the signer certificate is not in the signature");
+        return false;
+    }
+    std::vector<foundation::der::Certificate> trusted;
+    for (const auto& path : options.TrustedCertificates())
+        for (auto& c : LoadCertificates(path)) trusted.push_back(std::move(c));
+    const auto chain = foundation::pkcs7::VerifyChain(
+        *signer, info.certificates, trusted, info.signing_time.empty() ? NowUtc14() : info.signing_time);
+    if (!chain.valid) {
+        result.Status(ValidationStatus::Invalid);
+        result.Message(chain.error);
+        return false;
+    }
+    std::string path;
+    for (const auto& cn : chain.path) path += (path.empty() ? "" : " -> ") + cn;
+    if (options.Mode() == ValidationMode::Strict) {
+        result.Status(ValidationStatus::Undefined);
+        result.Message("certificate chain " + path + " is valid; revocation could not be checked");
+        return false;
+    }
+    result.Status(ValidationStatus::Valid);
+    result.Message("certificate chain " + path);
+    return true;
 }
 
 void Document::RemoveSignatureInternal(const std::string& field_name,

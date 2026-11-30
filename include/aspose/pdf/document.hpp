@@ -33,6 +33,11 @@
 namespace foundation::pages_tree { struct Tree; }
 namespace foundation::objects { struct Dump; }
 
+namespace Aspose::Pdf::Security {
+class ValidationOptions;
+class ValidationResult;
+}
+
 namespace Aspose::Pdf {
 namespace Text { class TextAbsorber; }
 namespace Text { class TextFragmentAbsorber; }
@@ -755,6 +760,12 @@ private:
     // detached CMS in /Contents and the RSA signature (foundation::pkcs7).
     // Trust chain and revocation are not checked.
     SignatureCheck VerifySignatureInternal(const std::string& field_name) const;
+    // VerifySignatureInternal plus, per `options`, the certificate chain to
+    // the trusted certificates (Signature::Verify / VerifySignature with
+    // ValidationOptions).
+    bool ValidateSignatureInternal(const std::string& field_name,
+                                   const Aspose::Pdf::Security::ValidationOptions& options,
+                                   Aspose::Pdf::Security::ValidationResult& result) const;
 
     // Remove the named signature (all signatures when `field_name` is
     // empty), via an incremental update: `keep_field` keeps an empty

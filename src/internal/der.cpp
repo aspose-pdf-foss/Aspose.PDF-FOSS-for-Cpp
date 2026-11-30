@@ -1,6 +1,7 @@
 #include "der.hpp"
 
 #include <stdexcept>
+#include <string>
 
 namespace foundation::der {
 
@@ -101,6 +102,23 @@ std::string CommonName(std::span<const std::byte> name_der) {
     return {};
 }
 
+std::string TimeString(const Node& n) {
+    std::string s(reinterpret_cast<const char*>(n.content.data()), n.content.size());
+    if (!s.empty() && s.back() == 'Z') s.pop_back();
+    if (n.tag == 0x17) {  // UTCTime YYMMDDHHMM[SS]
+        if (s.size() < 10) return {};
+        if (s.size() == 10) s += "00";
+        const int yy = std::stoi(s.substr(0, 2));
+        s = (yy >= 50 ? "19" : "20") + s;
+    } else if (n.tag == 0x18) {  // GeneralizedTime YYYYMMDDHHMMSS[.f]
+        if (s.size() < 14) return {};
+        s = s.substr(0, 14);
+    } else {
+        return {};
+    }
+    return s.size() == 14 ? s : std::string{};
+}
+
 Certificate ParseCertificate(std::span<const std::byte> der) {
     Certificate c;
     c.der = Copy(der);
@@ -115,6 +133,26 @@ Certificate ParseCertificate(std::span<const std::byte> der) {
     c.issuer = Copy(tbs[i + 2].whole);
     c.subject = Copy(tbs[i + 4].whole);
     c.subject_cn = CommonName(tbs[i + 4].whole);
+    c.tbs = Copy(top[0].whole);
+    c.signature_alg = Copy(top[1].whole);
+    if (top[2].tag == 0x03 && !top[2].content.empty()) c.signature = Copy(top[2].content.subspan(1));
+    const auto validity = Children(tbs[i + 3]);
+    if (validity.size() == 2) {
+        c.not_before = TimeString(validity[0]);
+        c.not_after = TimeString(validity[1]);
+    }
+    // Extensions [3] { SEQUENCE OF Extension }: basicConstraints.
+    for (std::size_t k = i + 6; k < tbs.size(); ++k) {
+        if (tbs[k].tag != 0xA3) continue;
+        for (const Node& ext : Children(ReadOne(tbs[k].content))) {
+            const auto e = Children(ext);
+            if (e.size() < 2 || Oid(e[0]) != "2.5.29.19") continue;
+            const Node value = e.back();  // OCTET STRING { BasicConstraints }
+            const auto bc = Children(ReadOne(value.content));
+            if (!bc.empty() && bc[0].tag == 0x01 && !bc[0].content.empty())
+                c.is_ca = bc[0].content[0] != std::byte{0};
+        }
+    }
     const auto spki = Children(tbs[i + 5]);
     if (spki.size() == 2 && spki[1].tag == 0x03 && !spki[1].content.empty()) {
         const auto alg = Children(spki[0]);

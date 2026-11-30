@@ -93,6 +93,12 @@ may change in any release.
   `Form::AutoRecalculate` is set.
 - RSASSA-PSS signing: `Signature::UseRsaPss(true)` signs with an RSA key using PSS (SHA-256,
   MGF1-SHA-256, 32-byte salt) instead of PKCS#1 v1.5; OpenSSL verifies the result.
+- Certificate chain validation: `Signature::Verify(options, result)` and
+  `PdfFileSignature::VerifySignature(name, options, result)` with the new
+  `Security::ValidationOptions` / `ValidationResult` check, after the signature itself, the signer's
+  chain up to trusted certificates given with `ValidationOptions::AddTrustedCertificate` (PEM or
+  DER): every link's signature (RSA, RSA-PSS, ECDSA), validity at the signing time and CA
+  constraints. Revocation is not checked; `ValidationMode::Strict` therefore ends `Undefined`.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 

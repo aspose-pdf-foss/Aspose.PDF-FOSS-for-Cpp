@@ -1,4 +1,5 @@
 #include <aspose/pdf/facades/pdf_file_signature.hpp>
+#include <aspose/pdf/security/validation_options.hpp>
 
 #include <cstddef>
 #include <cstdio>
@@ -260,6 +261,16 @@ bool PdfFileSignature::VerifySigned(const std::string& sigName) {
 bool PdfFileSignature::VerifySignature(const std::string& sigName) {
     if (document_ == nullptr) return false;
     return document_->VerifySignatureInternal(sigName).valid;
+}
+bool PdfFileSignature::VerifySignature(const std::string& sigName,
+                                       const Aspose::Pdf::Security::ValidationOptions& options,
+                                       Aspose::Pdf::Security::ValidationResult& result) {
+    if (document_ == nullptr) {
+        result.Status(Aspose::Pdf::Security::ValidationStatus::Invalid);
+        result.Message("no document is bound");
+        return false;
+    }
+    return document_->ValidateSignatureInternal(sigName, options, result);
 }
 bool PdfFileSignature::VerifySignature(const SignatureName& sigName) {
     return VerifySignature(sigName.Name);

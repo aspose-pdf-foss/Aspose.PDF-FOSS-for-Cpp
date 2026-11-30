@@ -3,6 +3,7 @@
 #include <utility>
 
 #include <aspose/pdf/document.hpp>
+#include <aspose/pdf/security/validation_options.hpp>
 
 namespace Aspose::Pdf::Forms {
 
@@ -17,6 +18,16 @@ bool Signature::Verify() {
     // it can be valid yet.
     if (document_ == nullptr) return false;
     return document_->VerifySignatureInternal(field_name_).valid;
+}
+
+bool Signature::Verify(const Aspose::Pdf::Security::ValidationOptions& options,
+                       Aspose::Pdf::Security::ValidationResult& result) {
+    if (document_ == nullptr) {
+        result.Status(Aspose::Pdf::Security::ValidationStatus::Invalid);
+        result.Message("the signature is not bound to a signed document");
+        return false;
+    }
+    return document_->ValidateSignatureInternal(field_name_, options, result);
 }
 
 SignatureCustomAppearance&

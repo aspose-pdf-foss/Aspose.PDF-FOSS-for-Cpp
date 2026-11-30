@@ -29,6 +29,11 @@ class Document;
 namespace Facades { class PdfFileSignature; }
 }
 
+namespace Aspose::Pdf::Security {
+class ValidationOptions;
+class ValidationResult;
+}
+
 namespace Aspose::Pdf::Forms {
 
 class Signature {
@@ -44,6 +49,14 @@ public:
     // trust chain and revocation are not checked). A Signature not bound
     // to a signed document returns false.
     bool Verify();
+
+    // Verify with options: the cryptographic check, then (Mode OnlyCheck or
+    // Strict, CheckCertificateChain) the signer's certificate chain to one
+    // of options.TrustedCertificates(), each certificate valid at the
+    // signing time. Strict mode also needs revocation, which is not
+    // available, so it ends Undefined. Returns true when `result` is Valid.
+    bool Verify(const Aspose::Pdf::Security::ValidationOptions& options,
+                Aspose::Pdf::Security::ValidationResult& result);
 
     SignatureCustomAppearance& CustomAppearance() noexcept;
     const SignatureCustomAppearance& CustomAppearance() const noexcept;

@@ -24,8 +24,7 @@
 //   * Sign / Certify overloads taking System.Drawing.Rectangle —
 //     Drawing.Rectangle cascade.
 //   * GetDateTime (System.DateTime) — DateTime cascade.
-//   * VerifySignature(…, ValidationOptions, ValidationResult) /
-//     (…, X509Certificate2) and TryExtractCertificate(X509) /
+//   * VerifySignature(…, X509Certificate2) and TryExtractCertificate(X509) /
 //     GetSignaturesInfo (SignatureAlgorithmInfo) — crypto-type cascades.
 // =============================================================================
 
@@ -48,6 +47,11 @@ class Document;
 #pragma warning(push)
 #pragma warning(disable: 4250)
 #endif
+
+namespace Aspose::Pdf::Security {
+class ValidationOptions;
+class ValidationResult;
+}
 
 namespace Aspose::Pdf::Facades {
 
@@ -114,6 +118,10 @@ public:
     // trust and revocation are not checked.
     bool VerifySigned(const std::string& sigName);
     bool VerifySignature(const std::string& sigName);
+    // With options: see Forms::Signature::Verify(options, result).
+    bool VerifySignature(const std::string& sigName,
+                         const Aspose::Pdf::Security::ValidationOptions& options,
+                         Aspose::Pdf::Security::ValidationResult& result);
     bool VerifySignature(const SignatureName& sigName);
     std::string GetSignerName(const std::string& sigName);
     std::string GetSignerName(const SignatureName& sigName);

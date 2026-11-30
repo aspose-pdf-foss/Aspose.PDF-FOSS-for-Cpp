@@ -273,4 +273,116 @@ Verification VerifyDetached(std::span<const std::byte> cms,
     return v;
 }
 
+namespace {
+
+// The signature algorithm of an AlgorithmIdentifier verified over
+// `message` with `key`'s public key.
+bool VerifyWithAlgorithm(const der::Certificate& key, std::span<const std::byte> alg_der,
+                         std::span<const std::byte> message, std::span<const std::byte> signature) {
+    const Node alg = der::ReadOne(alg_der);
+    const auto parts = Children(alg);
+    if (parts.empty()) return false;
+    const std::string oid = Oid(parts[0]);
+    if (oid == "1.2.840.113549.1.1.10") {
+        PssParams pss;
+        return ParsePssParams(parts, pss) && RsaPssVerify(key, message, signature, pss);
+    }
+    if (oid.rfind("1.2.840.113549.1.1.", 0) == 0) return RsaVerify(key, message, signature);
+    crypto::Hash h;
+    if (oid == "1.2.840.10045.4.1") h = crypto::Hash::Sha1;
+    else if (oid == "1.2.840.10045.4.3.2") h = crypto::Hash::Sha256;
+    else if (oid == "1.2.840.10045.4.3.3") h = crypto::Hash::Sha384;
+    else if (oid == "1.2.840.10045.4.3.4") h = crypto::Hash::Sha512;
+    else return false;
+    const ec::Curve* curve = ec::CurveByOid(key.ec_curve_oid);
+    return curve != nullptr && ec::VerifyDigest(*curve, key.ec_point, crypto::HashOf(h, message), signature);
+}
+
+}  // namespace
+
+bool VerifyCertificateSignature(const der::Certificate& cert, const der::Certificate& issuer) {
+    if (cert.tbs.empty() || cert.signature.empty() || cert.issuer != issuer.subject) return false;
+    try {
+        return VerifyWithAlgorithm(issuer, cert.signature_alg, cert.tbs, cert.signature);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+CmsInfo ReadCms(std::span<const std::byte> cms) {
+    CmsInfo info;
+    try {
+        std::size_t pos = 0;
+        const Node ci = der::Read(cms, pos);
+        const auto ci_parts = Children(ci);
+        if (ci_parts.size() < 2) return info;
+        const auto sd = Children(der::ReadOne(ci_parts[1].content));
+        for (std::size_t i = 3; i < sd.size(); ++i) {
+            if (sd[i].tag == 0xA0)
+                for (const Node& c : Children(sd[i]))
+                    if (c.tag == 0x30) info.certificates.push_back(der::ParseCertificate(c.whole));
+            if (sd[i].tag == 0x31 && !Children(sd[i]).empty()) {
+                const auto si = Children(Children(sd[i]).front());
+                if (si.size() > 3 && si[3].tag == 0xA0)
+                    for (const Node& attr : Children(si[3])) {
+                        const auto a = Children(attr);
+                        if (a.size() == 2 && Oid(a[0]) == "1.2.840.113549.1.9.5" && !Children(a[1]).empty())
+                            info.signing_time = der::TimeString(Children(a[1]).front());
+                    }
+            }
+        }
+    } catch (const std::exception&) {
+    }
+    return info;
+}
+
+ChainCheck VerifyChain(const der::Certificate& leaf, const std::vector<der::Certificate>& pool,
+                       const std::vector<der::Certificate>& trusted, const std::string& time) {
+    ChainCheck r;
+    if (trusted.empty()) {
+        r.error = "no trusted certificates to build the chain to";
+        return r;
+    }
+    auto in_validity = [&](const der::Certificate& c) {
+        return time.empty() || ((c.not_before.empty() || c.not_before <= time) &&
+                                (c.not_after.empty() || time <= c.not_after));
+    };
+    auto is_trusted = [&](const der::Certificate& c) {
+        for (const auto& t : trusted)
+            if (t.der == c.der) return true;
+        return false;
+    };
+    const der::Certificate* cur = &leaf;
+    for (int depth = 0; depth < 16; ++depth) {
+        r.path.push_back(cur->subject_cn);
+        if (!in_validity(*cur)) {
+            r.error = "certificate \"" + cur->subject_cn + "\" is not valid at the signing time";
+            return r;
+        }
+        if (is_trusted(*cur)) {
+            r.valid = true;
+            return r;
+        }
+        // An issuer whose key verifies this certificate: trusted first.
+        const der::Certificate* next = nullptr;
+        for (const auto* list : {&trusted, &pool})
+            for (const auto& cand : *list)
+                if (next == nullptr && cand.der != cur->der && VerifyCertificateSignature(*cur, cand))
+                    next = &cand;
+        if (next == nullptr) {
+            r.error = cur->issuer == cur->subject
+                          ? "the chain ends at an untrusted root \"" + cur->subject_cn + "\""
+                          : "no issuer found for \"" + cur->subject_cn + "\"";
+            return r;
+        }
+        if (!next->is_ca && !is_trusted(*next)) {
+            r.error = "issuer \"" + next->subject_cn + "\" is not a CA";
+            return r;
+        }
+        cur = next;
+    }
+    r.error = "certificate chain too long";
+    return r;
+}
+
 }  // namespace foundation::pkcs7

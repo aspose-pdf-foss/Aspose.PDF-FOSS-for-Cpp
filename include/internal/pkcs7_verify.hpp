@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "der.hpp"
 
@@ -29,5 +30,30 @@ struct Verification {
 // `cms` may carry trailing zero padding (a PDF /Contents placeholder).
 Verification VerifyDetached(std::span<const std::byte> cms,
                             std::span<const std::byte> content);
+
+// The certificates a CMS SignedData carries, and its signingTime attribute
+// ("YYYYMMDDHHMMSS", "" when absent).
+struct CmsInfo {
+    std::vector<der::Certificate> certificates;
+    std::string signing_time;
+};
+CmsInfo ReadCms(std::span<const std::byte> cms);
+
+// Whether `cert`'s signature verifies with `issuer`'s public key (RSA
+// PKCS#1 v1.5, RSASSA-PSS or ECDSA).
+bool VerifyCertificateSignature(const der::Certificate& cert, const der::Certificate& issuer);
+
+// Certificate path validation (RFC 5280 §6, without policies or name
+// constraints): from `leaf` up through `pool` to one of `trusted`, each
+// link's signature verified, each certificate valid at `time`
+// ("YYYYMMDDHHMMSS"), and every issuer a CA (basicConstraints, or a
+// trusted certificate). Revocation is not checked.
+struct ChainCheck {
+    bool valid = false;
+    std::string error;
+    std::vector<std::string> path;  // subject common names, leaf first
+};
+ChainCheck VerifyChain(const der::Certificate& leaf, const std::vector<der::Certificate>& pool,
+                       const std::vector<der::Certificate>& trusted, const std::string& time);
 
 }  // namespace foundation::pkcs7

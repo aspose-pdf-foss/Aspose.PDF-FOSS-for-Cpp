@@ -47,7 +47,20 @@ struct Certificate {
     std::vector<std::byte> exponent;
     std::string ec_curve_oid;           // EC public key: namedCurve OID
     std::vector<std::byte> ec_point;    // ... and its point (uncompressed)
+    // For checking the certificate's own signature (RFC 5280 §4.1.1):
+    std::vector<std::byte> tbs;             // tbsCertificate, DER
+    std::vector<std::byte> signature_alg;   // signatureAlgorithm, DER
+    std::vector<std::byte> signature;       // signatureValue bits
+    // Validity as "YYYYMMDDHHMMSS" (UTC).
+    std::string not_before;
+    std::string not_after;
+    // basicConstraints cA (false when the extension is absent).
+    bool is_ca = false;
 };
+
+// UTCTime / GeneralizedTime content as "YYYYMMDDHHMMSS" (UTC; "" when
+// malformed). Two-digit UTCTime years: 50..99 -> 19xx, else 20xx.
+std::string TimeString(const Node& n);
 
 // Parse a DER X.509 certificate. Throws std::runtime_error when malformed.
 Certificate ParseCertificate(std::span<const std::byte> der);
