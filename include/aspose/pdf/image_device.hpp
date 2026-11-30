@@ -19,6 +19,10 @@ class Page;
 class PageSize;
 }
 
+namespace foundation::page_renderer {
+struct RenderedPage;
+}
+
 namespace Aspose::Pdf::Devices {
 
 class ImageDevice : public PageDevice {
@@ -48,10 +52,17 @@ public:
 
     const class Resolution& Resolution() const noexcept;
 
+    // Output size in pixels (a PageSize gives its numbers as pixels, as in
+    // Aspose.PDF); 0 = the page's own size at Resolution(). The page is
+    // stretched to fill the output.
     int Width() const noexcept;
     int Height() const noexcept;
 
 protected:
+    // Rasterise `page` at the device's size or resolution.
+    foundation::page_renderer::RenderedPage RenderPage(const ::Aspose::Pdf::Page& page,
+                                                       bool transparent = false) const;
+
     int width_ = 0;
     int height_ = 0;
     class Resolution resolution_{72};

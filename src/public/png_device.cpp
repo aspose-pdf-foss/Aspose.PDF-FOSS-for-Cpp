@@ -30,18 +30,12 @@ PngDevice::PngDevice(const ::Aspose::Pdf::PageSize& pageSize)
 
 void PngDevice::Process(const ::Aspose::Pdf::Page& page,
                         std::ostream& output) {
-    const auto& bytes = page.doc_->bytes_;
-    const double dpi = static_cast<double>(Resolution().X());
     // TransparentBackground passes through to the renderer's
     // canvas-init step (0,0,0,0 vs 255,255,255,255) — matches
     // python / csharp peer behaviour. Avoids the
     // white-pixel-to-alpha-zero post-pass that would clobber
     // intentional white page content.
-    auto rendered = foundation::page_renderer::Render(
-        std::span<const std::byte>(bytes.data(), bytes.size()),
-        page.leaf_index_,
-        dpi,
-        TransparentBackground());
+    auto rendered = RenderPage(page, TransparentBackground());
 
     // Public PngDevice emits the Rgba (color type 6) variant.
     // Matches csharp's PngDevice (which passes new Options() →

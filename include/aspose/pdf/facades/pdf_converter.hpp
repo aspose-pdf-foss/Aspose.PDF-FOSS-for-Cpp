@@ -113,6 +113,8 @@ public:
     int PageCount() const;
 
 private:
+    void RenderTiffSized(const std::string& outputFile, const Aspose::Pdf::PageSize& pageSize,
+                         const Aspose::Pdf::Devices::TiffSettings& settings);
     void RenderTiff(const std::string& outputFile,
                     const Aspose::Pdf::Devices::Resolution& resolution,
                     const Aspose::Pdf::Devices::TiffSettings* settings);

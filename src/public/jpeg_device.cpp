@@ -46,12 +46,8 @@ JpegDevice::JpegDevice(const ::Aspose::Pdf::PageSize& pageSize,
 
 void JpegDevice::Process(const ::Aspose::Pdf::Page& page,
                          std::ostream& output) {
-    const auto& bytes = page.doc_->bytes_;
     const double dpi = static_cast<double>(Resolution().X());
-    const auto rendered = foundation::page_renderer::Render(
-        std::span<const std::byte>(bytes.data(), bytes.size()),
-        page.leaf_index_,
-        dpi);
+    const auto rendered = RenderPage(page);
 
     foundation::dct_encoder::Options options;
     options.quality = static_cast<std::uint8_t>(quality_);

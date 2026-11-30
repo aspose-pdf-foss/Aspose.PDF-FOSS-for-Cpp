@@ -6,6 +6,7 @@
 #include <aspose/pdf/document.hpp>
 #include <aspose/pdf/page.hpp>
 #include <aspose/pdf/page_collection.hpp>
+#include <aspose/pdf/page_size.hpp>
 #include <aspose/pdf/png_device.hpp>
 #include <aspose/pdf/tiff_device.hpp>
 
@@ -50,6 +51,15 @@ void PdfConverter::RenderTiff(
     }
 }
 
+// Every page drawn into a pageSize.Width() x pageSize.Height() pixel image.
+void PdfConverter::RenderTiffSized(const std::string& outputFile, const Aspose::Pdf::PageSize& pageSize,
+                                   const Aspose::Pdf::Devices::TiffSettings& settings) {
+    if (document_ == nullptr) return;
+    std::ofstream out(outputFile, std::ios::binary | std::ios::trunc);
+    Aspose::Pdf::Devices::TiffDevice dev(pageSize, resolution_, settings);
+    dev.Process(*document_, FirstPage(), LastPage(), out);
+}
+
 void PdfConverter::SaveAsTIFF(const std::string& outputFile) {
     RenderTiff(outputFile, resolution_, nullptr);
 }
@@ -66,14 +76,13 @@ void PdfConverter::SaveAsTIFF(const std::string& outputFile, int xResolution,
                nullptr);
 }
 void PdfConverter::SaveAsTIFF(const std::string& outputFile,
-                              Aspose::Pdf::PageSize) {
-    // PageSize fitting deferred — v1 renders at the configured resolution.
-    RenderTiff(outputFile, resolution_, nullptr);
+                              Aspose::Pdf::PageSize pageSize) {
+    RenderTiffSized(outputFile, pageSize, Aspose::Pdf::Devices::TiffSettings{});
 }
 void PdfConverter::SaveAsTIFF(
-    const std::string& outputFile, Aspose::Pdf::PageSize,
+    const std::string& outputFile, Aspose::Pdf::PageSize pageSize,
     const Aspose::Pdf::Devices::TiffSettings& settings) {
-    RenderTiff(outputFile, resolution_, &settings);
+    RenderTiffSized(outputFile, pageSize, settings);
 }
 void PdfConverter::SaveAsTIFF(
     const std::string& outputFile, int xResolution, int yResolution,
@@ -122,8 +131,8 @@ void PdfConverter::SaveAsTIFFClassF(const std::string& outputFile,
                nullptr);
 }
 void PdfConverter::SaveAsTIFFClassF(const std::string& outputFile,
-                                    Aspose::Pdf::PageSize) {
-    RenderTiff(outputFile, resolution_, nullptr);
+                                    Aspose::Pdf::PageSize pageSize) {
+    RenderTiffSized(outputFile, pageSize, Aspose::Pdf::Devices::TiffSettings{});
 }
 
 // ===== Page-by-page image extraction (real → PNG) ============================
@@ -150,9 +159,14 @@ void PdfConverter::GetNextImage(const std::string& outputFile) {
 }
 
 void PdfConverter::GetNextImage(const std::string& outputFile,
-                                Aspose::Pdf::PageSize) {
-    // PageSize fitting deferred — render at the configured resolution.
-    GetNextImage(outputFile);
+                                Aspose::Pdf::PageSize pageSize) {
+    // The page drawn into a pageSize.Width() x pageSize.Height() pixel image.
+    if (!HasNextImage()) return;
+    Aspose::Pdf::Page page = document_->Pages()[next_image_];
+    std::ofstream out(outputFile, std::ios::binary | std::ios::trunc);
+    Aspose::Pdf::Devices::PngDevice dev(pageSize, resolution_);
+    dev.Process(page, out);
+    ++next_image_;
 }
 
 // ===== Properties ============================================================

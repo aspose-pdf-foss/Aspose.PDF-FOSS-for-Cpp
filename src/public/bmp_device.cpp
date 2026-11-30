@@ -28,12 +28,7 @@ BmpDevice::BmpDevice(const ::Aspose::Pdf::PageSize& pageSize)
 
 void BmpDevice::Process(const ::Aspose::Pdf::Page& page,
                         std::ostream& output) {
-    const auto& bytes = page.doc_->bytes_;
-    const double dpi = static_cast<double>(Resolution().X());
-    const auto rendered = foundation::page_renderer::Render(
-        std::span<const std::byte>(bytes.data(), bytes.size()),
-        page.leaf_index_,
-        dpi);
+    const auto rendered = RenderPage(page);
 
     // Public BmpDevice emits the 24-bit BI_RGB variant — alpha
     // is dropped on encode. The 32-bit BI_BITFIELDS variant is

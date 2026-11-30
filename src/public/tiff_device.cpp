@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <cmath>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -371,17 +372,26 @@ TiffDevice::TiffDevice(const ::Aspose::Pdf::PageSize& pageSize,
       height_(static_cast<int>(pageSize.Height())),
       settings_(settings), converter_(&converter) {}
 
+namespace {
+
+// One page at the device's fixed size (when set) or resolution.
+foundation::page_renderer::RenderedPage RenderOne(std::span<const std::byte> input, std::size_t leaf, int width,
+                                                  int height, const Resolution& resolution) {
+    if (width > 0 && height > 0)
+        return foundation::page_renderer::RenderToSize(input, leaf, static_cast<std::uint32_t>(width),
+                                                       static_cast<std::uint32_t>(height));
+    return foundation::page_renderer::Render(input, leaf, static_cast<double>(resolution.X()));
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Process overrides
 // ---------------------------------------------------------------------------
 
 void TiffDevice::Process(const ::Aspose::Pdf::Page& page,
                          std::ostream& output) {
-    const auto& bytes = page.doc_->bytes_;
-    const double dpi = static_cast<double>(resolution_.X());
-    const auto rendered = foundation::page_renderer::Render(
-        std::span<const std::byte>(bytes.data(), bytes.size()),
-        page.leaf_index_, dpi);
+    const auto rendered = RenderOne(std::span<const std::byte>(page.doc_->bytes_.data(), page.doc_->bytes_.size()), page.leaf_index_, Width(), Height(), resolution_);
 
     std::vector<PreparedPage> prepared;
     prepared.push_back(PreparePage(
@@ -408,11 +418,7 @@ void TiffDevice::Process(const ::Aspose::Pdf::Document& document,
     prepared.reserve(static_cast<std::size_t>(toPage - fromPage + 1));
     for (int p = fromPage; p <= toPage; ++p) {
         auto page = pages[p];
-        const auto& bytes = page.doc_->bytes_;
-        const double dpi = static_cast<double>(resolution_.X());
-        const auto rendered = foundation::page_renderer::Render(
-            std::span<const std::byte>(bytes.data(), bytes.size()),
-            page.leaf_index_, dpi);
+        const auto rendered = RenderOne(std::span<const std::byte>(page.doc_->bytes_.data(), page.doc_->bytes_.size()), page.leaf_index_, Width(), Height(), resolution_);
         prepared.push_back(PreparePage(
             rendered, settings_.Depth(), converter_));
     }

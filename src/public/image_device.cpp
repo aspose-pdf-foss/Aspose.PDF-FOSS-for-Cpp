@@ -7,6 +7,7 @@
 
 #include "page_renderer.hpp"
 
+#include <cmath>
 #include <span>
 
 namespace Aspose::Pdf::Devices {
@@ -41,13 +42,21 @@ ImageDevice::ImageDevice(const ::Aspose::Pdf::PageSize& pageSize,
     resolution_ = resolution;
 }
 
+foundation::page_renderer::RenderedPage ImageDevice::RenderPage(const ::Aspose::Pdf::Page& page,
+                                                                bool transparent) const {
+    const auto& bytes = page.doc_->bytes_;
+    const std::span<const std::byte> input(bytes.data(), bytes.size());
+    const int w = Width(), h = Height();
+    if (w > 0 && h > 0)
+        return foundation::page_renderer::RenderToSize(input, page.leaf_index_, static_cast<std::uint32_t>(w),
+                                                       static_cast<std::uint32_t>(h), transparent);
+    return foundation::page_renderer::Render(input, page.leaf_index_, static_cast<double>(resolution_.X()),
+                                             transparent);
+}
+
 ::Aspose::Pdf::BitmapInfo
 ImageDevice::GetBitmap(const ::Aspose::Pdf::Page& page) {
-    const auto& bytes = page.doc_->bytes_;
-    const double dpi = static_cast<double>(resolution_.X());
-    auto rendered = foundation::page_renderer::Render(
-        std::span<const std::byte>(bytes.data(), bytes.size()),
-        page.leaf_index_, dpi);
+    auto rendered = RenderPage(page);
     return ::Aspose::Pdf::BitmapInfo(
         std::move(rendered.pixels),
         static_cast<int>(rendered.width),

@@ -50,4 +50,12 @@ RenderedPage Render(std::span<const std::byte> input,
                     double target_dpi,
                     bool transparent_background = false);
 
+// Render one page into exactly width x height pixels: the page (after
+// /Rotate) is scaled to fill the raster, independently along x and y.
+RenderedPage RenderToSize(std::span<const std::byte> input,
+                          std::uint64_t page_index,
+                          std::uint32_t width,
+                          std::uint32_t height,
+                          bool transparent_background = false);
+
 }  // namespace foundation::page_renderer

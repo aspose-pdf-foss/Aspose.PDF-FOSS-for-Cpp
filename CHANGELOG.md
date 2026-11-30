@@ -74,6 +74,10 @@ may change in any release.
 - `PdfAction::GetECMAScriptString` returns JavaScript for more actions: `app.launchURL` (URI),
   `this.pageNum` / `this.gotoNamedDest` (go-to), `app.execMenuItem` (named) and
   `this.submitForm` (submit). It was empty for all but JavaScript actions.
+- Image and TIFF devices built with a width and height or a `PageSize` render pages into exactly
+  that many pixels (the page is stretched to fill them); they used to keep the size only as a
+  property and render at the resolution. `PdfConverter::GetNextImage`, `SaveAsTIFF` and
+  `SaveAsTIFFClassF` with a `PageSize` now use it.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 

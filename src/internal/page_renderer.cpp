@@ -3710,27 +3710,6 @@ DeviceSize PageDeviceSize(double page_w_pdf, double page_h_pdf,
     return DeviceSize{px(dw), px(dh)};
 }
 
-Matrix UserToDeviceCtm(double page_w_pdf,
-                       double page_h_pdf,
-                       std::int32_t rotate_degrees,
-                       double dpi,
-                       double origin_x = 0.0,
-                       double origin_y = 0.0) {
-    // The MediaBox origin (llx, lly) is frequently non-zero — and
-    // sometimes negative (e.g. a form authored at [-90 -1008 702 216]).
-    // Content is drawn relative to that origin, so the viewport must map
-    // [llx, lly, urx, ury], not [0, 0, w, h]; Viewport shifts the box
-    // origin to (0,0) for us. Dropping the origin pushes the whole page
-    // off-canvas (renders blank).
-    foundation::transform::Rect mb{origin_x, origin_y,
-                                   origin_x + page_w_pdf,
-                                   origin_y + page_h_pdf};
-    const DeviceSize ds = PageDeviceSize(page_w_pdf, page_h_pdf,
-                                         rotate_degrees, dpi);
-    return foundation::transform::Viewport(
-        mb, rotate_degrees, ds.width, ds.height);
-}
-
 // Render each annotation's normal appearance stream (/AP /N) on top
 // of the page content (PDF §12.5.5). For each /Annots entry that is
 // not Hidden/NoView, the appearance Form XObject is mapped so its
@@ -3846,14 +3825,16 @@ void RenderAnnotations(Raster& dst, const Matrix& page_ctm,
 
 }  // namespace
 
-RenderedPage Render(std::span<const std::byte> input,
-                    std::uint64_t page_index,
-                    double target_dpi,
-                    bool transparent_background) {
-    if (target_dpi <= 0.0) {
-        throw std::invalid_argument(
-            "foundation::page_renderer::Render: target_dpi must be > 0");
-    }
+namespace {
+
+// Render at `target_dpi`, or into fixed_w x fixed_h pixels when both are
+// non-zero.
+RenderedPage RenderImpl(std::span<const std::byte> input,
+                        std::uint64_t page_index,
+                        double target_dpi,
+                        std::uint32_t fixed_w,
+                        std::uint32_t fixed_h,
+                        bool transparent_background) {
 
     foundation::pages_tree::Tree tree;
     Dump dump;
@@ -3874,8 +3855,9 @@ RenderedPage Render(std::span<const std::byte> input,
     const auto& leaf = tree.leaves[
         static_cast<std::size_t>(page_index)];
 
-    const DeviceSize ds = PageDeviceSize(leaf.width, leaf.height,
-                                         leaf.rotation, target_dpi);
+    const DeviceSize ds = fixed_w != 0 && fixed_h != 0
+                              ? DeviceSize{fixed_w, fixed_h}
+                              : PageDeviceSize(leaf.width, leaf.height, leaf.rotation, target_dpi);
     const auto pixel_w = ds.width;
     const auto pixel_h = ds.height;
 
@@ -3912,9 +3894,9 @@ RenderedPage Render(std::span<const std::byte> input,
         }
     }
 
-    const Matrix page_ctm = UserToDeviceCtm(
-        leaf.width, leaf.height, leaf.rotation,
-        target_dpi, origin_x, origin_y);
+    const Matrix page_ctm = foundation::transform::Viewport(
+        foundation::transform::Rect{origin_x, origin_y, origin_x + leaf.width, origin_y + leaf.height},
+        leaf.rotation, pixel_w, pixel_h);
 
     const auto* page_obj = FindObject(dump, leaf.id);
     if (page_obj) {
@@ -3954,6 +3936,31 @@ RenderedPage Render(std::span<const std::byte> input,
     out.height = pixel_h;
     out.pixels = std::move(dst.pixels);
     return out;
+}
+
+}  // namespace
+
+RenderedPage Render(std::span<const std::byte> input,
+                    std::uint64_t page_index,
+                    double target_dpi,
+                    bool transparent_background) {
+    if (target_dpi <= 0.0) {
+        throw std::invalid_argument(
+            "foundation::page_renderer::Render: target_dpi must be > 0");
+    }
+    return RenderImpl(input, page_index, target_dpi, 0, 0, transparent_background);
+}
+
+RenderedPage RenderToSize(std::span<const std::byte> input,
+                          std::uint64_t page_index,
+                          std::uint32_t width,
+                          std::uint32_t height,
+                          bool transparent_background) {
+    if (width == 0 || height == 0) {
+        throw std::invalid_argument(
+            "foundation::page_renderer::RenderToSize: width and height must be > 0");
+    }
+    return RenderImpl(input, page_index, 72.0, width, height, transparent_background);
 }
 
 }  // namespace foundation::page_renderer

@@ -102,6 +102,8 @@ public:
 
     const class Resolution& Resolution() const noexcept;
 
+    // Output size in pixels per page (a PageSize gives its numbers as
+    // pixels); 0 = the page's own size at Resolution().
     int Width() const noexcept;
     int Height() const noexcept;
 
