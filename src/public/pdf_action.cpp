@@ -28,6 +28,25 @@
 
 namespace Aspose::Pdf::Annotations {
 
+namespace {
+
+// A JavaScript string literal for `s`.
+std::string JsString(const std::string& s) {
+    std::string out = "\"";
+    for (char c : s) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"': out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            default: out += c;
+        }
+    }
+    return out + "\"";
+}
+
+}  // namespace
+
 // ---- PdfAction (abstract base) ---------------------------------------------
 
 std::string PdfAction::GetECMAScriptString() const { return std::string(); }
@@ -46,7 +65,9 @@ const std::string& GoToURIAction::URI() const noexcept { return uri_; }
 
 void GoToURIAction::URI(std::string value) { uri_ = std::move(value); }
 
-std::string GoToURIAction::GetECMAScriptString() const { return std::string(); }
+std::string GoToURIAction::GetECMAScriptString() const {
+    return uri_.empty() ? std::string() : "app.launchURL(" + JsString(uri_) + ", true);";
+}
 
 std::string GoToURIAction::ToString() const { return uri_; }
 
@@ -139,7 +160,13 @@ void GoToAction::Destination(const IAppointment& value) {
     destination_ = value.CloneAppointment();
 }
 
-std::string GoToAction::GetECMAScriptString() const { return std::string(); }
+std::string GoToAction::GetECMAScriptString() const {
+    // this.pageNum is 0-based.
+    if (const auto* d = dynamic_cast<const ExplicitDestination*>(destination_.get()); d && d->PageNumber() >= 1)
+        return "this.pageNum = " + std::to_string(d->PageNumber() - 1) + ";";
+    if (!named_destination_.empty()) return "this.gotoNamedDest(" + JsString(named_destination_) + ");";
+    return std::string();
+}
 
 std::string GoToAction::ToString() const {
     if (destination_) return destination_->ToString();
@@ -183,6 +210,10 @@ void NamedAction::Name(std::string value) { name_ = std::move(value); }
 
 std::string NamedAction::ToString() const { return name_; }
 
+std::string NamedAction::GetECMAScriptString() const {
+    return name_.empty() ? std::string() : "app.execMenuItem(" + JsString(name_) + ");";
+}
+
 std::unique_ptr<PdfAction> NamedAction::CloneAction() const {
     auto copy = std::make_unique<NamedAction>(PredefinedAction::NextPage);
     copy->name_ = name_;
@@ -211,6 +242,15 @@ std::unique_ptr<PdfAction> JavascriptAction::CloneAction() const {
 SubmitFormAction::SubmitFormAction() = default;
 
 int SubmitFormAction::Flags() const noexcept { return flags_; }
+
+std::string SubmitFormAction::GetECMAScriptString() const {
+    // Flags bit 3 (ExportFormat) selects HTML form format, bit 6
+    // (XFDF) and bit 9 (SubmitPDF) the other formats (§12.7.5.2).
+    if (url_.Name().empty()) return std::string();
+    std::string format = (flags_ & (1 << 8)) ? "PDF" : (flags_ & (1 << 5)) ? "XFDF"
+                         : (flags_ & (1 << 2)) ? "HTML" : "FDF";
+    return "this.submitForm({cURL: " + JsString(url_.Name()) + ", cSubmitAs: \"" + format + "\"});";
+}
 
 void SubmitFormAction::Flags(int value) { flags_ = value; }
 

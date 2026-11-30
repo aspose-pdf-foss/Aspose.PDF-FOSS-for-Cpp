@@ -25,8 +25,11 @@ class PdfAction : public IAppointment {
 public:
     ~PdfAction() override = default;
 
-    // Canonical PdfAction.GetECMAScriptString() — the action's ECMAScript
-    // (JavaScript) representation. Empty for non-script actions.
+    // Canonical PdfAction.GetECMAScriptString() — JavaScript that performs
+    // the action in a viewer (Acrobat JavaScript API): the script of a
+    // JavascriptAction, app.launchURL for a URI, this.pageNum /
+    // this.gotoNamedDest for a go-to, app.execMenuItem for a named action,
+    // this.submitForm for a submit. Empty when there is no equivalent.
     virtual std::string GetECMAScriptString() const;
 
     // IAppointment — default action text form. Concrete actions refine this.

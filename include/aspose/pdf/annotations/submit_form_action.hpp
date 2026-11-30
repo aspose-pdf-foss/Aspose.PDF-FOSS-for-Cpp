@@ -29,6 +29,7 @@ public:
     const Aspose::Pdf::FileSpecification& Url() const noexcept;
     void Url(const Aspose::Pdf::FileSpecification& value);
 
+    std::string GetECMAScriptString() const override;
     std::string ToString() const override;
 
 protected:

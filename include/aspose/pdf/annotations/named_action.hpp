@@ -23,6 +23,7 @@ public:
     const std::string& Name() const noexcept;
     void Name(std::string value);
 
+    std::string GetECMAScriptString() const override;
     std::string ToString() const override;
 
 protected:

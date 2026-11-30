@@ -9467,6 +9467,18 @@ void Document::LoadAcroFormFields(Aspose::Pdf::Forms::Form& form) {
 
         F::Field* raw = field.get();
         raw->PartialName(t);
+        // Check box / radio button: the on-state of the field's widget
+        // (its own /AP when merged, else the first kid's).
+        if (ft == "Btn" && (ff & (1LL << 16)) == 0) {
+            foundation::objects::Dict w = *fdict;
+            if (const auto* kv = DictGet(*fdict, "Kids"))
+                if (const auto* ka = std::get_if<foundation::objects::Array>(&kv->v); ka && !ka->items.empty())
+                    w = ResolveDictCopy(ka->items.front(), dump);
+            if (DictGet(w, "AP") != nullptr) {
+                raw->loaded_checked_state_ = WidgetOnState(w, dump);
+                if (auto* cb = dynamic_cast<F::CheckboxField*>(raw)) cb->ActiveState(raw->loaded_checked_state_);
+            }
+        }
         raw->ReadOnly((ff & (1LL << 0)) != 0);
         raw->Required((ff & (1LL << 1)) != 0);
         raw->Exportable((ff & (1LL << 2)) == 0);
@@ -9497,8 +9509,8 @@ void Document::LoadAcroFormFields(Aspose::Pdf::Forms::Form& form) {
             tx->MaxLen(static_cast<int>(ReadInt(DictGet(*fdict, "MaxLen"), 0)));
             tx->Value(vstr);
         } else if (auto* cb = dynamic_cast<F::CheckboxField*>(raw)) {
-            cb->Checked(!vstr.empty() && vstr != "Off");
             cb->Value(vstr);
+            cb->Checked(!vstr.empty() && vstr != "Off");
         } else if (auto* ch = dynamic_cast<F::ChoiceField*>(raw)) {
             if (const auto* opt = DictGet(*fdict, "Opt")) {
                 if (const auto* oarr =

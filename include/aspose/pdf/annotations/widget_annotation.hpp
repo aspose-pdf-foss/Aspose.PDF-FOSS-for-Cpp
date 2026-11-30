@@ -43,8 +43,9 @@ public:
 
     void Accept(AnnotationSelector& visitor) override;
 
-    // Returns the canonical "on" appearance state name for a
-    // checkable widget (typically the PDF name /Yes); empty for
+    // The "on" appearance state name of a checkable widget: for a widget
+    // read from a file, the non-Off key of its /AP /N; for a new check box
+    // its export value, for a radio option its option name. Empty for
     // widgets that aren't checkable.
     std::string GetCheckedStateName() const;
 
@@ -84,6 +85,10 @@ private:
     bool read_only_ = false;
     bool required_ = false;
     bool exportable_ = true;
+    // On-state name read from the file (empty for new widgets).
+    std::string loaded_checked_state_;
+
+    friend class Aspose::Pdf::Document;
 };
 
 }  // namespace Aspose::Pdf::Annotations

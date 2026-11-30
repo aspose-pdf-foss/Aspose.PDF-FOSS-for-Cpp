@@ -175,3 +175,30 @@ TEST(FormsSection3, CheckboxClone) {
     EXPECT_DOUBLE_EQ(copy->Rect().URX(), 20.0);
     delete copy;
 }
+
+TEST(FormsSection3, CheckedStateNameOfLoadedWidgets) {
+    // A loaded check box reports the on-state its /AP defines ("Ja"), a
+    // new one its export value.
+    const auto path = TmpPath("checked_state");
+    const std::string on = "0 g", off = "";
+    flatten_test::WritePdf(
+        path,
+        {"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+         "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /V /Ja /AS /Ja /Rect [10 10 30 30] "
+         "/P 3 0 R /AP << /N << /Ja 5 0 R /Off 6 0 R >> >> >>",
+         "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length " + std::to_string(on.size()) + " >>",
+         "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length 0 >>"},
+        {{5, on}, {6, off}});
+    Document doc{path};
+    auto* cb = FirstCheckbox(doc);
+    ASSERT_NE(cb, nullptr);
+    EXPECT_EQ(cb->GetCheckedStateName(), "Ja");
+    EXPECT_EQ(cb->ActiveState(), "Ja");
+    EXPECT_TRUE(cb->Checked());
+
+    CheckboxField fresh{doc, Rectangle(50, 50, 60, 60, false)};
+    fresh.ExportValue("On");
+    EXPECT_EQ(fresh.GetCheckedStateName(), "On");
+}

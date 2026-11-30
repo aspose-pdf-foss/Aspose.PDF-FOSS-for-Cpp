@@ -68,6 +68,12 @@ may change in any release.
   (`XmpValue::NamedValues`, `IsNamedValues`/`ToNamedValues`). Save writes arrays as `rdf:Seq` or
   `rdf:Bag`, structures with `rdf:parseType="Resource"`, and language-alternative properties
   (`dc:title`, `dc:description`, `dc:rights`) as `rdf:Alt` with an `x-default` item.
+- `WidgetAnnotation::GetCheckedStateName` returns the on-state name: the one in a loaded widget's
+  `/AP` (e.g. `Ja`), a new check box's export value, a radio option's name. A loaded check box's
+  `ActiveState` is also read from its appearance. Both used to be empty or `Yes`.
+- `PdfAction::GetECMAScriptString` returns JavaScript for more actions: `app.launchURL` (URI),
+  `this.pageNum` / `this.gotoNamedDest` (go-to), `app.execMenuItem` (named) and
+  `this.submitForm` (submit). It was empty for all but JavaScript actions.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 

@@ -5,6 +5,8 @@
 // accessors and the polymorphic clone-through-LinkAnnotation::Action path.
 // =============================================================================
 
+#include <aspose/pdf/annotations/go_to_action.hpp>
+#include <aspose/pdf/annotations/go_to_uri_action.hpp>
 #include <aspose/pdf/annotations/javascript_action.hpp>
 #include <aspose/pdf/annotations/link_annotation.hpp>
 #include <aspose/pdf/annotations/named_action.hpp>
@@ -75,4 +77,26 @@ TEST(ActionsSmoke, ClonesThroughLinkAnnotationAction) {
     auto* got = dynamic_cast<SubmitFormAction*>(link.Action());
     ASSERT_NE(got, nullptr);
     EXPECT_EQ(got->Url().Name(), "https://example.org/x");
+}
+
+TEST(ActionsSmoke, ECMAScriptForNonScriptActions) {
+    EXPECT_EQ(NamedAction{PredefinedAction::NextPage}.GetECMAScriptString(), "app.execMenuItem(\"NextPage\");");
+    GoToURIAction uri{"https://example.com/a\"b"};
+    EXPECT_EQ(uri.GetECMAScriptString(), "app.launchURL(\"https://example.com/a\\\"b\", true);");
+
+    Document doc;
+    doc.Pages().Add();
+    doc.Pages().Add();
+    auto second = doc.Pages()[2];
+    GoToAction go{second};
+    EXPECT_EQ(go.GetECMAScriptString(), "this.pageNum = 1;");
+    GoToAction named{doc, "Chapter1"};
+    EXPECT_EQ(named.GetECMAScriptString(), "this.gotoNamedDest(\"Chapter1\");");
+
+    SubmitFormAction submit;
+    EXPECT_TRUE(submit.GetECMAScriptString().empty());
+    submit.Url(FileSpecification("https://example.com/submit"));
+    submit.Flags(1 << 5);
+    EXPECT_EQ(submit.GetECMAScriptString(),
+              "this.submitForm({cURL: \"https://example.com/submit\", cSubmitAs: \"XFDF\"});");
 }

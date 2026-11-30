@@ -1,5 +1,8 @@
 #include <aspose/pdf/annotations/widget_annotation.hpp>
 
+#include <aspose/pdf/forms/checkbox_field.hpp>
+#include <aspose/pdf/forms/radio_button_option_field.hpp>
+
 #include <utility>
 
 namespace Aspose::Pdf::Annotations {
@@ -12,6 +15,10 @@ void WidgetAnnotation::Accept(AnnotationSelector& visitor) {
 }
 
 std::string WidgetAnnotation::GetCheckedStateName() const {
+    if (!loaded_checked_state_.empty()) return loaded_checked_state_;
+    if (const auto* cb = dynamic_cast<const Aspose::Pdf::Forms::CheckboxField*>(this)) return cb->ExportValue();
+    if (const auto* opt = dynamic_cast<const Aspose::Pdf::Forms::RadioButtonOptionField*>(this))
+        return opt->OptionName();
     return std::string{};
 }
 
