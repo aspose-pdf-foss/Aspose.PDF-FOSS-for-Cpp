@@ -404,6 +404,39 @@ void EmitRange(std::vector<std::uint8_t>& row, int from, int to,
     for (int x = lo; x < hi; ++x) row[x] = color;
 }
 
+// Uncompressed mode (T.4 §4.2.2.4 / Table 5, T.6 §2.2.6): after the
+// entrance code, each codeword is k zero bits and a 1. k <= 4 codes k
+// white pixels and one black, k = 5 codes five white pixels, and k >= 6
+// leaves the mode after k - 6 white pixels; the bit that follows (T) is
+// the colour of the next run. Pixels are written into ``row`` from ``x``
+// (which advances); returns T.
+int DecodeUncompressed(BitReader& r, std::vector<std::uint8_t>& row, int& x, int columns) {
+    for (;;) {
+        int k = 0;
+        while (r.Peek(1) == 0) {
+            if (r.BitsAvailable() <= 0) throw std::runtime_error("CCITT: truncated uncompressed mode");
+            r.Consume(1);
+            if (++k > 10) throw std::runtime_error("CCITT: invalid uncompressed-mode code");
+        }
+        r.Consume(1);
+        if (k <= 4) {
+            x += k;
+            if (x >= columns) throw std::runtime_error("CCITT: uncompressed mode overruns the row");
+            row[static_cast<std::size_t>(x)] = 1;
+            ++x;
+        } else if (k == 5) {
+            x += 5;
+        } else {
+            x += k - 6;
+            const int t = static_cast<int>(r.Peek(1));
+            r.Consume(1);
+            if (x > columns) throw std::runtime_error("CCITT: uncompressed mode overruns the row");
+            return t;
+        }
+        if (x > columns) throw std::runtime_error("CCITT: uncompressed mode overruns the row");
+    }
+}
+
 // Decode one 2D row. ``ref_changes`` is the previous row's
 // colour-change positions (sorted, no sentinel). On return,
 // ``cur_changes`` holds this row's colour-change positions and
@@ -493,9 +526,19 @@ void DecodeRow2D(BitReader& r, int columns,
             // a0_color unchanged: toggled twice.
             break;
         }
-        case Mode::Extension2D:
-            throw std::runtime_error(
-                "CCITT: 2D extension code not supported");
+        case Mode::Extension2D: {
+            // 0000001 + 111 enters uncompressed mode (T.4 Table 4); other
+            // extension values are reserved.
+            const std::uint32_t ext = r.Peek(3);
+            r.Consume(3);
+            if (ext != 0b111) {
+                throw std::runtime_error("CCITT: unsupported 2D extension code");
+            }
+            int x = (a0 < 0) ? 0 : a0;
+            a0_color = DecodeUncompressed(r, row, x, columns);
+            a0 = x;
+            break;
+        }
         }
     }
 
@@ -527,6 +570,12 @@ void DecodeRow1D(BitReader& r, int columns,
     int x = 0;
     bool is_white = true;
     while (x < columns) {
+        // 000000001 + 111 enters uncompressed mode (T.4 §4.1.2).
+        if (r.BitsAvailable() >= 12 && r.Peek(12) == 0b000000001111u) {
+            r.Consume(12);
+            is_white = DecodeUncompressed(r, row, x, columns) == 0;
+            continue;
+        }
         int run = DecodeRunLength(r, is_white);
         if (run < 0 || x + run > columns) {
             throw std::runtime_error(
@@ -807,16 +856,24 @@ DecodedImage Decode(std::span<const std::byte> stream,
     int columns = static_cast<int>(params.Columns);
     int target_rows = static_cast<int>(params.Rows);
 
-    auto handle_eol_prefix = [&]() {
+    // Fill bits and an EOL before a row: required with EndOfLine, and
+    // accepted without it (Group 3 encoders write EOLs regardless).
+    // Returns false at the end of the data or at RTC (EOL after EOL).
+    auto handle_eol_prefix = [&]() -> bool {
         if (params.EndOfLine) {
-            if (!ConsumeEOL(r)) {
-                throw std::runtime_error(
-                    "CCITT: missing EOL before row");
-            }
+            if (!ConsumeEOL(r)) return false;
+        } else if (r.BitsAvailable() >= 12 && r.Peek(12) == kEOL) {
+            r.Consume(12);
         }
         if (params.EncodedByteAlign) {
             r.AlignToByte();
         }
+        return r.BitsAvailable() > 0;
+    };
+    // Return to control (RTC): another EOL right after a row's EOL ends
+    // the data.
+    auto at_rtc = [&]() {
+        return r.BitsAvailable() >= 12 && r.Peek(12) == kEOL;
     };
 
     if (params.K < 0) {
@@ -849,19 +906,42 @@ DecodedImage Decode(std::span<const std::byte> stream,
         while (true) {
             if (target_rows > 0 && row_index >= target_rows) break;
             if (r.BitsAvailable() <= 0) break;
-            handle_eol_prefix();
+            if (!handle_eol_prefix()) break;
+            if (at_rtc()) break;
             DecodeRow1D(r, columns, row);
             rows.push_back(row);
             ++row_index;
         }
     } else {
-        // Group 3 mixed (K > 0) — every row is preceded by a tag bit:
-        // 1 = 1D row, 0 = 2D row. EOL framing optional. Not needed
-        // for the v1 fixture corpus (Pillow's libtiff doesn't emit
-        // K > 0); leave as a clearly-marked TODO so adding it later
-        // is a small focused patch rather than a rewrite.
-        throw std::runtime_error(
-            "CCITT: K > 0 (Group 3 mixed) not yet implemented");
+        // Group 3 two-dimensional (K > 0, T.4 §4.2): each row starts with
+        // a tag bit after its (optional) EOL — 1 for a one-dimensional
+        // row, 0 for a row coded against the one above.
+        int row_index = 0;
+        while (true) {
+            if (target_rows > 0 && row_index >= target_rows) break;
+            if (r.BitsAvailable() <= 0) break;
+            if (!handle_eol_prefix()) break;
+            if (r.BitsAvailable() < 1) break;
+            const std::uint32_t tag = r.Peek(1);
+            r.Consume(1);
+            if (r.BitsAvailable() >= 12 && r.Peek(12) == kEOL) break;  // RTC
+            if (tag == 1) {
+                DecodeRow1D(r, columns, row);
+                cur_changes.clear();
+                int prev = 0;
+                for (int x = 0; x < columns; ++x) {
+                    if (row[static_cast<std::size_t>(x)] != prev) {
+                        cur_changes.push_back(x);
+                        prev = row[static_cast<std::size_t>(x)];
+                    }
+                }
+            } else {
+                DecodeRow2D(r, columns, ref_changes, cur_changes, row);
+            }
+            rows.push_back(row);
+            ref_changes = cur_changes;
+            ++row_index;
+        }
     }
 
     DecodedImage out;

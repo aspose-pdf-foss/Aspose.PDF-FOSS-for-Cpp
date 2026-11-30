@@ -34,6 +34,10 @@ may change in any release.
 - JPEG (`/DCTDecode`) images in the extended sequential (SOF1, 8- and 12-bit samples) and
   lossless (SOF3, any predictor, point transform, restart intervals, 2-16-bit samples) processes;
   12-bit samples also in progressive JPEGs. These images used to render blank.
+- CCITT (`/CCITTFaxDecode`) images coded with Group 3 two-dimensional coding (`/K` > 0, common in
+  fax PDFs) and uncompressed mode, in both one- and two-dimensional rows. EOLs are accepted even
+  when `/EndOfLine` is false, and the return-to-control sequence ends the data. Such images used
+  to render blank.
 
 ### Fixed
 
