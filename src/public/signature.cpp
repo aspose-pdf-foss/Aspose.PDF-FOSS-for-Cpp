@@ -4,8 +4,6 @@
 
 #include <aspose/pdf/document.hpp>
 
-#include "_pending.hpp"
-
 namespace Aspose::Pdf::Forms {
 
 Signature::Signature(const std::string& pfx,
@@ -15,8 +13,9 @@ Signature::Signature(const std::string& pfx,
 
 bool Signature::Verify() {
     // Only a signature read from a signed document has bytes to check; a
-    // Signature built to sign with is not bound to any.
-    if (document_ == nullptr) PENDING("signature-verification");
+    // Signature built to sign with is not bound to any, so nothing about
+    // it can be valid yet.
+    if (document_ == nullptr) return false;
     return document_->VerifySignatureInternal(field_name_).valid;
 }
 

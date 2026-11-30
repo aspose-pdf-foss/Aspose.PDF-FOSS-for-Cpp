@@ -56,6 +56,15 @@ may change in any release.
 - Non-embedded `Symbol` and `ZapfDingbats` text renders: bundled DejaVu Sans subsets with the
   Adobe AFM widths stand in for them, and character codes go through each font's built-in
   encoding (or `/Differences`). Previously this text came out as Latin letters in a text font.
+- `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
+  field's existing ones (on the field's page unless one is given). It used to throw.
+
+### Changed
+
+- `CheckboxField::Value(name)` also sets `Checked` (false for `""` and `"Off"`), and on a check
+  box whose widgets have different on-states it selects the widget shown on.
+- `Signature::Verify()` on a signature not read from a signed document returns `false` instead
+  of throwing `std::logic_error`. No `PENDING` method bodies remain.
 
 ### Fixed
 

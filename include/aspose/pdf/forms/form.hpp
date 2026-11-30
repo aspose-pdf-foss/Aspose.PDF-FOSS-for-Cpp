@@ -239,8 +239,11 @@ private:
     // Places (widgets) of a field shown more than once
     // (AddFieldAppearance). New fields: the full list, the original first.
     struct Rendition {
-        int page = 0;  // 1-based; 0 = unbound
+        int page = 0;  // 1-based; 0 = unbound (loaded: the field's page)
         Aspose::Pdf::Rectangle rect;
+        // Check box option added to a loaded field: the widget's own
+        // on-state name. Empty = the field's on-state.
+        std::string state;
     };
     std::map<const Field*, std::vector<Rendition>> renditions_;
     // Loaded fields: their widget object ids as loaded, the ones removed,

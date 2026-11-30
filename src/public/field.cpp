@@ -16,6 +16,10 @@ bool Field::IsLoadedField() const noexcept {
     return owner_form_ != nullptr && owner_form_->loaded_ids_.count(this) != 0;
 }
 
+void Field::AddLoadedPlace(int page, Aspose::Pdf::Rectangle rect, std::string state) {
+    owner_form_->added_renditions_[this].push_back(Form::Rendition{page, std::move(rect), std::move(state)});
+}
+
 void Field::Flatten() {
     if (owner_form_ != nullptr) owner_form_->FlattenField(*this);
 }

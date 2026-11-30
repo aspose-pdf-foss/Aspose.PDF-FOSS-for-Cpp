@@ -42,7 +42,7 @@ public:
     // For a signature read from a loaded document's signature field:
     // verifies it (digest of the signed byte ranges and the RSA signature;
     // trust chain and revocation are not checked). A Signature not bound
-    // to a signed document throws std::logic_error.
+    // to a signed document returns false.
     bool Verify();
 
     SignatureCustomAppearance& CustomAppearance() noexcept;

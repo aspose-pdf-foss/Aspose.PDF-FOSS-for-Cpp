@@ -1,7 +1,5 @@
 #include <aspose/pdf/forms/checkbox_field.hpp>
 
-#include "_pending.hpp"
-
 #include <algorithm>
 #include <utility>
 
@@ -50,7 +48,7 @@ void CheckboxField::AddOption(const std::string& optionName,
 
 void CheckboxField::AddOption(const std::string& optionName, int page,
                                Aspose::Pdf::Rectangle rect) {
-    if (IsLoadedField()) PENDING("checkbox-options-on-loaded-field");
+    if (IsLoadedField()) AddLoadedPlace(page, rect, optionName);
     options_.push_back(Option{optionName, std::move(rect), page});
 }
 
@@ -78,6 +76,7 @@ const std::string& CheckboxField::Value() const noexcept {
     return Field::Value();
 }
 void CheckboxField::Value(std::string v) {
+    checked_ = !v.empty() && v != "Off";
     Field::Value(std::move(v));
 }
 

@@ -125,6 +125,9 @@ protected:
 
     // True when this field was read from the document's /AcroForm.
     bool IsLoadedField() const noexcept;
+    // Loaded field: queue one more widget for Save (`state` = its
+    // on-state name for a check box option, empty for the field's own).
+    void AddLoadedPlace(int page, Aspose::Pdf::Rectangle rect, std::string state);
 
     friend class TextBoxField;
 

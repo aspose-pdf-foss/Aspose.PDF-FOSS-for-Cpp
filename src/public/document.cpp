@@ -11112,8 +11112,19 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
         auto* check = dynamic_cast<F::CheckboxField*>(fp);
         const bool is_radio =
             dynamic_cast<F::RadioButtonField*>(fp) != nullptr;
+        // A check box whose widgets carry different on-states (options):
+        // only the one named by Value() is on.
+        bool value_names_widget = false;
+        if (check != nullptr) {
+            if (const auto* kv = DictGet(d, "Kids")) {
+                if (const auto* ka = std::get_if<foundation::objects::Array>(&kv->v))
+                    for (const auto& kid : ka->items)
+                        if (WidgetOnState(ResolveDictCopy(kid, dump), dump) == check->Value())
+                            value_names_widget = true;
+            }
+        }
         const std::string on_state = WidgetOnState(d, dump);
-        ApplyFieldValue(d, fp, on_state);
+        ApplyFieldValue(d, fp, value_names_widget ? check->Value() : on_state);
         ApplyFieldAttrs(d, fp, &loaded_dr_faces);
         const bool merged_widget = DictGet(d, "Kids") == nullptr;
         if (merged_widget) ApplyWidgetAttrs(d, fp, true);
@@ -11122,7 +11133,8 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
             ApplyActionEdit(d, ViewOf(action_edit->second), &dump);
         bool first_kid = true;
         auto widget_on = [&](const std::string& state) {
-            if (check != nullptr) return check->Checked();
+            if (check != nullptr)
+                return check->Checked() && (!value_names_widget || state == check->Value());
             if (is_radio) return !fp->Value().empty() && fp->Value() == state;
             return false;
         };
@@ -11248,7 +11260,8 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
     auto append_widget = [&](foundation::objects::Dict& wd,
                              Aspose::Pdf::Forms::Field* fp,
                              const Aspose::Pdf::Rectangle& r,
-                             std::uint32_t page_id) {
+                             std::uint32_t page_id,
+                             const std::string& on_state = "Yes") {
         {
             foundation::objects::Array arr;
             for (double d_val : {r.LLX(), r.LLY(), r.URX(), r.URY()}) {
@@ -11279,7 +11292,7 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                 emit_ap(w, h, fa::CheckBox(w, h, false), "ZaDb",
                         "ZapfDingbats");
             foundation::objects::Dict n;
-            n.entries.emplace_back("Yes", ref_v(yes));
+            n.entries.emplace_back(on_state, ref_v(yes));
             n.entries.emplace_back("Off", ref_v(off));
             ap.entries.emplace_back("N", dict_v(std::move(n)));
         } else if (auto* lb =
@@ -11355,9 +11368,48 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                 rit != form_->removed_widget_ids_.end())
             removed = rit->second;
         auto* check = dynamic_cast<F::CheckboxField*>(fp);
-        auto widget_on = [&](const std::string&) {
-            return check != nullptr && check->Checked();
+        // On-state names of the widgets the field keeps, then the added ones.
+        std::vector<std::string> states;
+        auto collect = [&](const foundation::objects::Value& kid) {
+            const auto* kr = std::get_if<foundation::objects::Ref>(&kid.v);
+            if (kr == nullptr || removed.count(kr->id)) return;
+            const auto* ko = FindObject(dump, kr->id);
+            if (const auto* kd = ko ? std::get_if<foundation::objects::Dict>(&ko->value.v) : nullptr)
+                states.push_back(WidgetOnState(*kd, dump));
         };
+        if (const auto* kv = DictGet(*od, "Kids")) {
+            if (const auto* ka = std::get_if<foundation::objects::Array>(&kv->v))
+                for (const auto& kid : ka->items) collect(kid);
+        } else if (!removed.count(id)) {
+            states.push_back(WidgetOnState(*od, dump));
+        }
+        const std::string field_on = states.empty() ? std::string("Yes") : states.front();
+        if (auto ait = form_->added_renditions_.find(fp); ait != form_->added_renditions_.end())
+            for (const auto& rend : ait->second) states.push_back(rend.state.empty() ? field_on : rend.state);
+        // The selected state: Value() when it names a widget, else the first.
+        std::string selected = field_on;
+        if (check != nullptr &&
+            std::find(states.begin(), states.end(), check->Value()) != states.end())
+            selected = check->Value();
+        auto widget_on = [&](const std::string& state) {
+            return check != nullptr && check->Checked() && state == selected;
+        };
+        // Page of the field's first widget: where options added without
+        // a page go.
+        std::uint32_t loaded_page = 0;
+        {
+            const foundation::objects::Dict* first = od;
+            foundation::objects::Dict kid_copy;
+            if (const auto* kv = DictGet(*od, "Kids")) {
+                const auto* ka = std::get_if<foundation::objects::Array>(&kv->v);
+                if (ka != nullptr && !ka->items.empty()) {
+                    kid_copy = ResolveDictCopy(ka->items.front(), dump);
+                    first = &kid_copy;
+                }
+            }
+            if (const auto* pv = DictGet(*first, "P"))
+                if (const auto* pr = std::get_if<foundation::objects::Ref>(&pv->v)) loaded_page = pr->id;
+        }
         // Keys of the field itself (PDF §12.7.3.1, §12.7.4); the rest of a
         // merged field+widget dict belongs to the widget.
         static const std::set<std::string> kFieldKeys = {
@@ -11388,7 +11440,7 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
             } else {
                 drop_annots.insert(id);
             }
-            ApplyFieldValue(parent, fp, on_state);
+            ApplyFieldValue(parent, fp, check != nullptr ? selected : on_state);
             for (auto& item : fields_arr.items)
                 if (auto* r = std::get_if<foundation::objects::Ref>(&item.v);
                         r != nullptr && r->id == id)
@@ -11423,7 +11475,8 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                 dirty.push_back(std::move(kdirty));
             }
             ApplyFieldValue(parent, fp,
-                            first_state.empty() ? "Yes" : first_state);
+                            check != nullptr ? selected
+                            : first_state.empty() ? "Yes" : first_state);
             for (auto it = parent.entries.begin(); it != parent.entries.end();) {
                 if (it->first == "AS") it = parent.entries.erase(it);
                 else ++it;
@@ -11436,11 +11489,13 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                 kd.entries.emplace_back("Type", PageNameValue("Annot"));
                 kd.entries.emplace_back("Subtype", PageNameValue("Widget"));
                 kd.entries.emplace_back("Parent", ref_v(parent_id));
-                const std::uint32_t kpage = page_id_of(rend.page);
-                append_widget(kd, fp, rend.rect, kpage);
+                std::uint32_t kpage = page_id_of(rend.page);
+                if (kpage == 0 && !rend.state.empty()) kpage = loaded_page;
+                const std::string kstate = rend.state.empty() ? field_on : rend.state;
+                append_widget(kd, fp, rend.rect, kpage, kstate);
                 if (check != nullptr)
                     kd.entries.emplace_back(
-                        "AS", PageNameValue(check->Checked() ? "Yes" : "Off"));
+                        "AS", PageNameValue(widget_on(kstate) ? kstate.c_str() : "Off"));
                 const std::uint32_t kid_id = next_id++;
                 foundation::pdf_writer_incremental::DirtyObject ko;
                 ko.id = kid_id; ko.generation = 0; ko.value.v = std::move(kd);

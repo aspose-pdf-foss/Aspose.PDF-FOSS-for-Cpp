@@ -58,13 +58,13 @@ TEST(FormsSignatureHierarchySmoke, SignatureAccessorRoundtrip) {
     EXPECT_TRUE(sig.ByteRange().empty());
 }
 
-TEST(FormsSignatureHierarchySmoke, UnboundVerifyThrows) {
+TEST(FormsSignatureHierarchySmoke, UnboundVerifyIsFalse) {
     // A Signature built to sign with is not bound to signed bytes, so
-    // Verify() must not report success: it throws std::logic_error.
+    // there is nothing that could verify.
     PKCS7 sig{"/etc/cert.pfx", "p7pass"};
-    EXPECT_THROW(sig.Verify(), std::logic_error);
+    EXPECT_FALSE(sig.Verify());
     PKCS7 blank;
-    EXPECT_THROW(blank.Verify(), std::logic_error);
+    EXPECT_FALSE(blank.Verify());
 }
 
 TEST(FormsSignatureHierarchySmoke, PKCS1AndPKCS7CtorsCompile) {

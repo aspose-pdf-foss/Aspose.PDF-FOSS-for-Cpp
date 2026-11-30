@@ -37,11 +37,11 @@ public:
 
     // ---- Mutation ----
 
-    // Add another widget (an option with its own export value) to a new
-    // check box: Save writes a parent field with one widget per option —
-    // the original first. The one-argument form places it below the
-    // lowest widget; `page` is 1-based. Throws std::logic_error for a
-    // check box loaded from a file.
+    // Add another widget (an option with its own export value): Save writes
+    // a parent field with one widget per option — the original first. On a
+    // check box loaded from a file the new widget joins the existing ones.
+    // The one-argument form places it below the lowest widget; `page` is
+    // 1-based (0 = the field's page). Value(optionName) selects an option.
     void AddOption(const std::string& optionName);
     void AddOption(const std::string& optionName,
                    Aspose::Pdf::Rectangle rect);
@@ -63,8 +63,9 @@ public:
     bool Checked() const noexcept;
     void Checked(bool value) noexcept;
 
-    // CheckboxField re-declares Value (shadows Field::Value); v1
-    // chains through Field storage.
+    // CheckboxField re-declares Value (shadows Field::Value): the on-state
+    // name of the selected widget. Setting it also sets Checked (false for
+    // "" and "Off").
     const std::string& Value() const noexcept;
     void Value(std::string value);
 

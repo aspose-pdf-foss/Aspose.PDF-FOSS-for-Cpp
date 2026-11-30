@@ -103,8 +103,19 @@ TEST(FormsSection3, CheckboxOptionsOnNewField) {
     EXPECT_EQ(flatten_test::CountSubtype(page, "Widget"), 3);
 }
 
-TEST(FormsSection3, CheckboxOptionsOnLoadedFieldThrow) {
+namespace {
+CheckboxField* FirstCheckbox(Document& doc) {
+    for (Field* f : doc.Form().Fields())
+        if (auto* cb = dynamic_cast<CheckboxField*>(f)) return cb;
+    return nullptr;
+}
+}  // namespace
+
+TEST(FormsSection3, CheckboxOptionsOnLoadedField) {
+    // A loaded single-widget check box gains an option: the field is split
+    // into a parent plus two widgets, and Value() picks the one shown on.
     const auto path = TmpPath("checkbox_loaded");
+    const auto out = TmpPath("checkbox_loaded_opt");
     {
         Document doc{flatten_test::HelloWorldPdf()};
         CheckboxField c{doc, Rectangle(100, 600, 115, 615, false)};
@@ -112,10 +123,42 @@ TEST(FormsSection3, CheckboxOptionsOnLoadedFieldThrow) {
         doc.Form().Add(c, 1);
         doc.Save(path);
     }
-    Document doc{path};
-    for (Field* f : doc.Form().Fields())
-        if (auto* cb = dynamic_cast<CheckboxField*>(f))
-            EXPECT_THROW(cb->AddOption("Extra"), std::logic_error);
+    {
+        Document doc{path};
+        auto* cb = FirstCheckbox(doc);
+        ASSERT_NE(cb, nullptr);
+        cb->AddOption("Extra");
+        cb->Value("Extra");
+        EXPECT_TRUE(cb->Checked());
+        doc.Save(out);
+    }
+    const std::string bytes = ReadFile(out);
+    EXPECT_NE(bytes.find("/V /Extra"), std::string::npos);
+    EXPECT_NE(bytes.find("/AS /Extra"), std::string::npos);
+    const auto page = flatten_test::ParsePage(bytes, 0);
+    EXPECT_EQ(flatten_test::CountSubtype(page, "Widget"), 2);
+
+    // Reload: one field, value Extra; a third option on page 1, then the
+    // original state selected again.
+    const auto out2 = TmpPath("checkbox_loaded_opt2");
+    {
+        Document doc{out};
+        auto* cb = FirstCheckbox(doc);
+        ASSERT_NE(cb, nullptr);
+        EXPECT_EQ(cb->Value(), "Extra");
+        EXPECT_TRUE(cb->Checked());
+        cb->AddOption("Third", 1, Rectangle(200, 600, 215, 615, false));
+        cb->Value("Third");
+        doc.Save(out2);
+    }
+    const std::string b2 = ReadFile(out2);
+    const auto page2 = flatten_test::ParsePage(b2, 0);
+    EXPECT_EQ(flatten_test::CountSubtype(page2, "Widget"), 3);
+    Document doc{out2};
+    auto* cb = FirstCheckbox(doc);
+    ASSERT_NE(cb, nullptr);
+    EXPECT_EQ(cb->Value(), "Third");
+    EXPECT_EQ(doc.Form().Fields().size(), 1u);
 }
 
 TEST(FormsSection3, CheckboxClone) {
