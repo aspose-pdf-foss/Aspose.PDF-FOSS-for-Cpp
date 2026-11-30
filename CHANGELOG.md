@@ -50,6 +50,9 @@ may change in any release.
   nothing.
 - Fill and stroke colours set with `sc`/`scn` honour DeviceN (any number of colorants), Indexed,
   Lab and ICCBased colour spaces as well as Separation.
+- Blend modes (`/BM` in an ExtGState): all sixteen separable and non-separable modes apply to
+  path fills and strokes. Highlight annotations, whose appearance multiplies over the page, no
+  longer hide the text under them.
 
 ### Fixed
 

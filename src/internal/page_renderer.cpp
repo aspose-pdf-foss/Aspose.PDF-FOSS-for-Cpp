@@ -1960,6 +1960,9 @@ struct Gstate {
     // / shading so semi-transparent overlays composite correctly.
     double fill_alpha = 1.0;
     double stroke_alpha = 1.0;
+    // Blend mode (§11.3.5) from an ExtGState /BM; kBlendNormal = plain
+    // source-over.
+    int blend_mode = 0;
     // Clipping path (§8.5.4), approximated by its axis-aligned device
     // bounding box — the common rectangular `re W n` case is exact.
     // `has_clip` false = no clip (whole page). Snapshotted by q/Q;
@@ -2201,6 +2204,88 @@ std::vector<Subpath> ToSubpaths(const Path& path) {
         subs.push_back(std::move(cur));
     }
     return subs;
+}
+
+// Blend modes (§11.3.5): separable (Table 136) and non-separable
+// (Table 137). 0 = Normal.
+enum BlendMode : int {
+    kBlendNormal = 0, kBlendMultiply, kBlendScreen, kBlendOverlay, kBlendDarken, kBlendLighten,
+    kBlendColorDodge, kBlendColorBurn, kBlendHardLight, kBlendSoftLight, kBlendDifference,
+    kBlendExclusion, kBlendHue, kBlendSaturation, kBlendColor, kBlendLuminosity,
+};
+
+int BlendModeFromName(const std::string& n) {
+    static const char* const kNames[] = {"Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten",
+                                         "ColorDodge", "ColorBurn", "HardLight", "SoftLight", "Difference",
+                                         "Exclusion", "Hue", "Saturation", "Color", "Luminosity"};
+    for (int i = 0; i < 16; ++i) {
+        if (n == kNames[i]) return i;
+    }
+    if (n == "Compatible") return kBlendNormal;
+    return -1;
+}
+
+double BlendChannel(int mode, double b, double s) {
+    switch (mode) {
+        case kBlendMultiply: return b * s;
+        case kBlendScreen: return b + s - b * s;
+        case kBlendOverlay: return BlendChannel(kBlendHardLight, s, b);
+        case kBlendDarken: return std::min(b, s);
+        case kBlendLighten: return std::max(b, s);
+        case kBlendColorDodge: return b == 0 ? 0 : (s >= 1 ? 1 : std::min(1.0, b / (1 - s)));
+        case kBlendColorBurn: return b >= 1 ? 1 : (s <= 0 ? 0 : 1 - std::min(1.0, (1 - b) / s));
+        case kBlendHardLight: return s <= 0.5 ? b * 2 * s : BlendChannel(kBlendScreen, b, 2 * s - 1);
+        case kBlendSoftLight: {
+            if (s <= 0.5) return b - (1 - 2 * s) * b * (1 - b);
+            const double d = b <= 0.25 ? ((16 * b - 12) * b + 4) * b : std::sqrt(b);
+            return b + (2 * s - 1) * (d - b);
+        }
+        case kBlendDifference: return std::fabs(b - s);
+        case kBlendExclusion: return b + s - 2 * b * s;
+        default: return s;
+    }
+}
+
+foundation::colorspace::ColorRgb Blend(int mode, const foundation::colorspace::ColorRgb& b,
+                                       const foundation::colorspace::ColorRgb& s) {
+    using C = foundation::colorspace::ColorRgb;
+    if (mode < kBlendHue) {
+        return {BlendChannel(mode, b.r, s.r), BlendChannel(mode, b.g, s.g), BlendChannel(mode, b.b, s.b)};
+    }
+    auto lum = [](const C& c) { return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b; };
+    auto clip_color = [&](C c) {
+        const double l = lum(c);
+        const double n = std::min({c.r, c.g, c.b}), x = std::max({c.r, c.g, c.b});
+        auto fix = [&](double v) {
+            if (n < 0) v = l + (v - l) * l / (l - n);
+            if (x > 1) v = l + (v - l) * (1 - l) / (x - l);
+            return v;
+        };
+        return C{fix(c.r), fix(c.g), fix(c.b)};
+    };
+    auto set_lum = [&](C c, double l) {
+        const double d = l - lum(c);
+        return clip_color(C{c.r + d, c.g + d, c.b + d});
+    };
+    auto sat = [](const C& c) { return std::max({c.r, c.g, c.b}) - std::min({c.r, c.g, c.b}); };
+    auto set_sat = [](C c, double sv) {
+        double* ch[3] = {&c.r, &c.g, &c.b};
+        std::sort(ch, ch + 3, [](double* x, double* y) { return *x < *y; });
+        if (*ch[2] > *ch[0]) {
+            *ch[1] = (*ch[1] - *ch[0]) * sv / (*ch[2] - *ch[0]);
+            *ch[2] = sv;
+        } else {
+            *ch[1] = *ch[2] = 0;
+        }
+        *ch[0] = 0;
+        return c;
+    };
+    switch (mode) {
+        case kBlendHue: return set_lum(set_sat(s, sat(b)), lum(b));
+        case kBlendSaturation: return set_lum(set_sat(b, sat(s)), lum(b));
+        case kBlendColor: return set_lum(s, lum(b));
+        default: return set_lum(b, lum(s));  // Luminosity
+    }
 }
 
 void StrokePath(Raster& dst, const Path& path,
@@ -3081,6 +3166,33 @@ void RenderContentImpl(
     // blobs wherever a shading pattern (which FillWithPattern leaves
     // unpainted) was selected. (e.g. the gradient circle/star on
     // features.pdf p12.)
+    // Paint with the current blend mode (§11.3.5): `draw(target, colour,
+    // alpha)` renders the shape. In Normal mode it draws straight onto
+    // the page; otherwise it draws its coverage into a mask and each
+    // covered pixel becomes (1 - a) * backdrop + a * B(backdrop, colour).
+    auto blended = [&](const auto& draw, const foundation::colorspace::ColorRgb& colour, double alpha) {
+        if (state.blend_mode == kBlendNormal) {
+            draw(dst, colour, alpha);
+            return;
+        }
+        Raster mask;
+        mask.width = dst.width;
+        mask.height = dst.height;
+        mask.pixels.assign(dst.pixels.size(), 0u);
+        draw(mask, foundation::colorspace::ColorRgb{1.0, 1.0, 1.0}, 1.0);
+        for (std::size_t i = 0; i + 3 < dst.pixels.size(); i += 4) {
+            const double a = mask.pixels[i + 3] / 255.0 * alpha;
+            if (a <= 0.0) continue;
+            const foundation::colorspace::ColorRgb bk{dst.pixels[i] / 255.0, dst.pixels[i + 1] / 255.0,
+                                                      dst.pixels[i + 2] / 255.0};
+            const auto mix = Blend(state.blend_mode, bk, colour);
+            dst.pixels[i + 0] = foundation::colorspace::Quantize((1 - a) * bk.r + a * mix.r);
+            dst.pixels[i + 1] = foundation::colorspace::Quantize((1 - a) * bk.g + a * mix.g);
+            dst.pixels[i + 2] = foundation::colorspace::Quantize((1 - a) * bk.b + a * mix.b);
+            dst.pixels[i + 3] = foundation::colorspace::Quantize(a + dst.pixels[i + 3] / 255.0 * (1 - a));
+        }
+    };
+
     auto fill_current = [&](FillRule rule) {
         if (state.fill_is_pattern && !state.fill_pattern.empty()) {
             FillWithPattern(dst, current, state.ctm, rule,
@@ -3088,10 +3200,18 @@ void RenderContentImpl(
                             dump, resources, depth, state.fill_alpha,
                             clip_ptr());
         } else {
-            foundation::rasterizer::Fill(
-                dst, current, state.ctm, state.fill_color,
-                state.fill_alpha, rule, clip_ptr());
+            blended([&](Raster& target, const foundation::colorspace::ColorRgb& c, double al) {
+                        foundation::rasterizer::Fill(target, current, state.ctm, c, al, rule, clip_ptr());
+                    },
+                    state.fill_color, state.fill_alpha);
         }
+    };
+    auto stroke_current = [&]() {
+        blended([&](Raster& target, const foundation::colorspace::ColorRgb& c, double al) {
+                    StrokePath(target, current, state.ctm, c, state.line_width, state.dash_array,
+                               state.dash_phase, al, clip_ptr());
+                },
+                state.stroke_color, state.stroke_alpha);
     };
 
     for (const auto& op : cs.operations) {
@@ -3135,8 +3255,8 @@ void RenderContentImpl(
             // the constant-alpha entries /ca (non-stroking) and /CA
             // (stroking); each is applied only when present, so a
             // gs that sets neither leaves the current alpha intact.
-            // Other ExtGState keys (/BM, /SMask, /LW, /D, …) are not
-            // yet honoured.
+            // /BM sets the blend mode. Other ExtGState keys (/SMask,
+            // /LW, /D, …) are not yet honoured.
             if (const auto* nm = std::get_if<std::string>(&a[0].v)) {
                 if (const auto* egv = DictGet(*resources, "ExtGState")) {
                     if (const auto* egr = Resolve(dump, *egv)) {
@@ -3159,6 +3279,21 @@ void RenderContentImpl(
                                                 std::clamp(DictNumber(
                                                     dump, *gd, "CA",
                                                     1.0), 0.0, 1.0);
+                                        }
+                                        // /BM: a name, or an array whose
+                                        // first supported entry wins.
+                                        if (const auto* bmv = DictGet(*gd, "BM")) {
+                                            const auto* bmr = Resolve(dump, *bmv);
+                                            if (const auto* bn = bmr ? std::get_if<std::string>(&bmr->v) : nullptr) {
+                                                const int m = BlendModeFromName(*bn);
+                                                if (m >= 0) state.blend_mode = m;
+                                            } else if (const auto* ba = bmr ? std::get_if<foundation::objects::Array>(&bmr->v) : nullptr) {
+                                                for (const auto& it : ba->items) {
+                                                    const auto* in = std::get_if<std::string>(&it.v);
+                                                    const int m = in ? BlendModeFromName(*in) : -1;
+                                                    if (m >= 0) { state.blend_mode = m; break; }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3303,53 +3438,35 @@ void RenderContentImpl(
             fill_current(FillRule::EvenOdd);
             reset_path();
         } else if (name == "S") {
-            StrokePath(dst, current, state.ctm,
-                       state.stroke_color, state.line_width,
-                       state.dash_array, state.dash_phase,
-                       state.stroke_alpha, clip_ptr());
+            stroke_current();
             reset_path();
         } else if (name == "s") {
             current.segments.push_back(
                 {SegmentKind::Close,
                  {Point{0, 0}, Point{0, 0}}});
-            StrokePath(dst, current, state.ctm,
-                       state.stroke_color, state.line_width,
-                       state.dash_array, state.dash_phase,
-                       state.stroke_alpha, clip_ptr());
+            stroke_current();
             reset_path();
         } else if (name == "B") {
             fill_current(FillRule::NonZero);
-            StrokePath(dst, current, state.ctm,
-                       state.stroke_color, state.line_width,
-                       state.dash_array, state.dash_phase,
-                       state.stroke_alpha, clip_ptr());
+            stroke_current();
             reset_path();
         } else if (name == "B*") {
             fill_current(FillRule::EvenOdd);
-            StrokePath(dst, current, state.ctm,
-                       state.stroke_color, state.line_width,
-                       state.dash_array, state.dash_phase,
-                       state.stroke_alpha, clip_ptr());
+            stroke_current();
             reset_path();
         } else if (name == "b") {
             current.segments.push_back(
                 {SegmentKind::Close,
                  {Point{0, 0}, Point{0, 0}}});
             fill_current(FillRule::NonZero);
-            StrokePath(dst, current, state.ctm,
-                       state.stroke_color, state.line_width,
-                       state.dash_array, state.dash_phase,
-                       state.stroke_alpha, clip_ptr());
+            stroke_current();
             reset_path();
         } else if (name == "b*") {
             current.segments.push_back(
                 {SegmentKind::Close,
                  {Point{0, 0}, Point{0, 0}}});
             fill_current(FillRule::EvenOdd);
-            StrokePath(dst, current, state.ctm,
-                       state.stroke_color, state.line_width,
-                       state.dash_array, state.dash_phase,
-                       state.stroke_alpha, clip_ptr());
+            stroke_current();
             reset_path();
         } else if (name == "n") {
             reset_path();

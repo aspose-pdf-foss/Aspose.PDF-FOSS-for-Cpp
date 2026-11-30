@@ -1,0 +1,53 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /ExtGState << /G0 << /Type /ExtGState /BM /Normal >> /G1 << /Type /ExtGState /BM /Multiply >> /G2 << /Type /ExtGState /BM /Screen >> /G3 << /Type /ExtGState /BM /Overlay >> /G4 << /Type /ExtGState /BM /Darken >> /G5 << /Type /ExtGState /BM /Lighten >> /G6 << /Type /ExtGState /BM /ColorDodge >> /G7 << /Type /ExtGState /BM /ColorBurn >> /G8 << /Type /ExtGState /BM /HardLight >> /G9 << /Type /ExtGState /BM /SoftLight >> /G10 << /Type /ExtGState /BM /Difference >> /G11 << /Type /ExtGState /BM /Exclusion >> /G12 << /Type /ExtGState /BM /Hue >> /G13 << /Type /ExtGState /BM /Saturation >> /G14 << /Type /ExtGState /BM /Color >> /G15 << /Type /ExtGState /BM /Luminosity >> >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 1801 >>
+stream
+0.95 0.55 0.15 rg 0 150 25 50 re f 0.1 0.6 0.6 rg 25 150 25 50 re f q /G0 gs 0.4 0.3 0.8 rg 10 160 30 30 re f Q 0.95 0.55 0.15 rg 50 150 25 50 re f 0.1 0.6 0.6 rg 75 150 25 50 re f q /G1 gs 0.4 0.3 0.8 rg 60 160 30 30 re f Q 0.95 0.55 0.15 rg 100 150 25 50 re f 0.1 0.6 0.6 rg 125 150 25 50 re f q /G2 gs 0.4 0.3 0.8 rg 110 160 30 30 re f Q 0.95 0.55 0.15 rg 150 150 25 50 re f 0.1 0.6 0.6 rg 175 150 25 50 re f q /G3 gs 0.4 0.3 0.8 rg 160 160 30 30 re f Q 0.95 0.55 0.15 rg 0 100 25 50 re f 0.1 0.6 0.6 rg 25 100 25 50 re f q /G4 gs 0.4 0.3 0.8 rg 10 110 30 30 re f Q 0.95 0.55 0.15 rg 50 100 25 50 re f 0.1 0.6 0.6 rg 75 100 25 50 re f q /G5 gs 0.4 0.3 0.8 rg 60 110 30 30 re f Q 0.95 0.55 0.15 rg 100 100 25 50 re f 0.1 0.6 0.6 rg 125 100 25 50 re f q /G6 gs 0.4 0.3 0.8 rg 110 110 30 30 re f Q 0.95 0.55 0.15 rg 150 100 25 50 re f 0.1 0.6 0.6 rg 175 100 25 50 re f q /G7 gs 0.4 0.3 0.8 rg 160 110 30 30 re f Q 0.95 0.55 0.15 rg 0 50 25 50 re f 0.1 0.6 0.6 rg 25 50 25 50 re f q /G8 gs 0.4 0.3 0.8 rg 10 60 30 30 re f Q 0.95 0.55 0.15 rg 50 50 25 50 re f 0.1 0.6 0.6 rg 75 50 25 50 re f q /G9 gs 0.4 0.3 0.8 rg 60 60 30 30 re f Q 0.95 0.55 0.15 rg 100 50 25 50 re f 0.1 0.6 0.6 rg 125 50 25 50 re f q /G10 gs 0.4 0.3 0.8 rg 110 60 30 30 re f Q 0.95 0.55 0.15 rg 150 50 25 50 re f 0.1 0.6 0.6 rg 175 50 25 50 re f q /G11 gs 0.4 0.3 0.8 rg 160 60 30 30 re f Q 0.95 0.55 0.15 rg 0 0 25 50 re f 0.1 0.6 0.6 rg 25 0 25 50 re f q /G12 gs 0.4 0.3 0.8 rg 10 10 30 30 re f Q 0.95 0.55 0.15 rg 50 0 25 50 re f 0.1 0.6 0.6 rg 75 0 25 50 re f q /G13 gs 0.4 0.3 0.8 rg 60 10 30 30 re f Q 0.95 0.55 0.15 rg 100 0 25 50 re f 0.1 0.6 0.6 rg 125 0 25 50 re f q /G14 gs 0.4 0.3 0.8 rg 110 10 30 30 re f Q 0.95 0.55 0.15 rg 150 0 25 50 re f 0.1 0.6 0.6 rg 175 0 25 50 re f q /G15 gs 0.4 0.3 0.8 rg 160 10 30 30 re f Q
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 150 60] /Resources << /Font << /F 7 0 R >> >> /Contents 6 0 R /Annots [8 0 R] >>
+endobj
+6 0 obj
+<< /Length 34 >>
+stream
+BT /F 28 Tf 10 20 Td (HELLO) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+8 0 obj
+<< /Type /Annot /Subtype /Highlight /Rect [5 12 145 42] /QuadPoints [5 42 145 42 5 12 145 12] /C [1 1 0] /AP << /N 9 0 R >> >>
+endobj
+9 0 obj
+<< /Type /XObject /Subtype /Form /BBox [5 12 145 42] /Resources << /ExtGState << /GS0 << /Type /ExtGState /BM /Multiply >> >> >> /Length 37 >>
+stream
+q /GS0 gs 1 1 0 rg 5 12 140 30 re f Q
+endstream
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000900 00000 n 
+0000002753 00000 n 
+0000002893 00000 n 
+0000002977 00000 n 
+0000003047 00000 n 
+0000003189 00000 n 
+trailer << /Size 10 /Root 1 0 R >>
+startxref
+3402
+%%EOF
