@@ -84,6 +84,13 @@ may change in any release.
   `/MK` and `/BS` through the same properties, are redrawn with them, and are rewritten when
   changed. `FormFieldFacade` gains `BorderColor`/`BackgroundColor`, and
   `FormEditor::DecorateField` applies them with the border width and style.
+- Form calculations: `Field::Recalculate` evaluates the field's calculation script (`/AA /C`) —
+  Acrobat's `AFSimple_Calculate` (SUM, AVG, PRD, MIN, MAX) and simplified field notation
+  (`BVCALC … EVCALC`, with `+ - * /` and parentheses) — and sets the value; it returns false when
+  there is nothing it can compute (it always returned true before). New `Field::CalculationScript`
+  is read from and written to `/AA /C`; the calculation order `/CO` is loaded into
+  `Form::CalculatedFields`; new `Form::Recalculate()` runs them in order, and Save does so when
+  `Form::AutoRecalculate` is set.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 

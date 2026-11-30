@@ -293,6 +293,16 @@ void Form::CalculatedFields(std::vector<Field*> v) {
     calculated_fields_ = std::move(v);
 }
 
+void Form::Recalculate() {
+    if (!calculated_fields_.empty()) {
+        for (Field* f : calculated_fields_)
+            if (f != nullptr) f->Recalculate();
+        return;
+    }
+    for (Field* f : fields_)
+        if (f != nullptr && !f->CalculationScript().empty()) f->Recalculate();
+}
+
 bool Form::SignaturesExist() const noexcept { return signatures_exist_; }
 void Form::SignaturesExist(bool v) noexcept { signatures_exist_ = v; }
 

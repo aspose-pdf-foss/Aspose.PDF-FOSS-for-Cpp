@@ -99,7 +99,8 @@ TEST(FormsFieldSmoke, TextBoxRectCtorAndSetPosition) {
 TEST(FormsFieldSmoke, TextBoxFlattenAndRecalculate) {
     Document doc;
     TextBoxField f{doc};
-    EXPECT_TRUE(f.Recalculate());
+    // No calculation script (and no form): nothing to recalculate.
+    EXPECT_FALSE(f.Recalculate());
     // Flatten on a freshly-constructed field is a no-op v1; just
     // ensure it doesn't throw.
     f.Flatten();

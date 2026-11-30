@@ -170,10 +170,14 @@ public:
     // (canonical Field[] → std::vector<Field*>).
     std::vector<Field*> Fields() const;
 
-    // CalculatedFields is canonical setter-only (write-shadow on
-    // the read-only-ish base). v1 stores the list and exposes it
-    // back through Fields() iteration.
+    // CalculatedFields is canonical setter-only: the calculation order
+    // (/CO, §12.7.3). Loaded from the file's /CO. When AutoRecalculate is
+    // set, Save recalculates these fields in this order (every field with
+    // a calculation script when the list is empty).
     void CalculatedFields(std::vector<Field*> value);
+
+    // Recalculate every calculated field once, in calculation order.
+    void Recalculate();
 
     bool SignaturesExist() const noexcept;
     void SignaturesExist(bool value) noexcept;

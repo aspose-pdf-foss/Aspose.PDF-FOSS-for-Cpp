@@ -1661,6 +1661,8 @@ Document& Document::operator=(Document&&) noexcept = default;
 Document::~Document() = default;
 
 void Document::Save(const std::string& outputFileName) const {
+    // Form::AutoRecalculate: run the calculations before writing values.
+    if (form_ && form_->AutoRecalculate()) form_->Recalculate();
     const bool metadata_dirty = metadata_ && metadata_->Dirty();
     bool annots_dirty = false;
     for (const auto& slot : page_annotations_) {
@@ -9389,6 +9391,24 @@ void WriteChrome(foundation::objects::Dict& w, const foundation::field_appearanc
     EraseDictKey(w, "Border");
 }
 
+// A field's calculation script as /AA << /C << /S /JavaScript /JS (...) >> >>,
+// merged into an existing /AA.
+void AddCalculateAction(foundation::objects::Dict& d, const Aspose::Pdf::Forms::Field* fp) {
+    if (fp->CalculationScript().empty()) return;
+    foundation::objects::Dict js;
+    js.entries.emplace_back("S", PageNameValue("JavaScript"));
+    foundation::objects::String code;
+    code.bytes = EncodePdfString(fp->CalculationScript());
+    code.kind = foundation::objects::StringKind::Literal;
+    { foundation::objects::Value v; v.v = std::move(code); js.entries.emplace_back("JS", std::move(v)); }
+    foundation::objects::Dict aa;
+    if (const auto* av = DictGet(d, "AA"))
+        if (const auto* ad = std::get_if<foundation::objects::Dict>(&av->v)) aa = *ad;
+    { foundation::objects::Value v; v.v = std::move(js); SetDictKey(aa, "C", std::move(v)); }
+    foundation::objects::Value v; v.v = std::move(aa);
+    SetDictKey(d, "AA", std::move(v));
+}
+
 // The decoration part of a field, to tell whether it changed since load.
 std::string DecorKey(const Aspose::Pdf::Forms::Field* fp) {
     const auto c = ChromeOfField(fp, false);
@@ -9712,6 +9732,28 @@ void Document::LoadAcroFormFields(Aspose::Pdf::Forms::Form& form) {
                                 : c.style == 'I' ? BS::Inset : c.style == 'U' ? BS::Underline : BS::Solid);
             form.loaded_decor_[raw] = DecorKey(raw);
         }
+        // Calculation script: /AA /C, a JavaScript action whose /JS is a
+        // string or a stream.
+        if (const auto* aav = DictGet(*fdict, "AA")) {
+            const auto aa = ResolveDictCopy(*aav, dump);
+            if (const auto* cv = DictGet(aa, "C")) {
+                const auto c = ResolveDictCopy(*cv, dump);
+                if (const auto* js = DictGet(c, "JS")) {
+                    const foundation::objects::Value* jv = js;
+                    if (const auto* jr = std::get_if<foundation::objects::Ref>(&js->v))
+                        if (const auto* jo = FindObject(dump, jr->id)) jv = &jo->value;
+                    if (const auto* st = std::get_if<foundation::objects::Stream>(&jv->v)) {
+                        std::vector<std::byte> body(st->body.begin(), st->body.end());
+                        if (StreamIsFlate(st->header)) {
+                            try { body = foundation::flate::Decode(body); } catch (const std::exception&) { body.clear(); }
+                        }
+                        raw->CalculationScript(std::string(reinterpret_cast<const char*>(body.data()), body.size()));
+                    } else {
+                        raw->CalculationScript(ReadStrOrName(jv));
+                    }
+                }
+            }
+        }
         form.loaded_values_[raw] = FieldEffectiveValue(raw);
         form.loaded_attrs_[raw] = FieldAttrsKey(raw);
         form.fields_.push_back(raw);
@@ -9719,6 +9761,19 @@ void Document::LoadAcroFormFields(Aspose::Pdf::Forms::Form& form) {
         form.owned_fields_.push_back(std::move(field));
     }
     form.loaded_count_ = form.owned_fields_.size();
+    // Calculation order (/CO): references to fields.
+    if (const auto* co = DictGet(*acro, "CO")) {
+        if (const auto* ca = std::get_if<foundation::objects::Array>(&co->v)) {
+            std::vector<F::Field*> order;
+            for (const auto& it : ca->items) {
+                const auto* r = std::get_if<foundation::objects::Ref>(&it.v);
+                if (r == nullptr) continue;
+                for (const auto& [f, id] : form.loaded_ids_)
+                    if (id == r->id) order.push_back(const_cast<F::Field*>(f));
+            }
+            form.calculated_fields_ = std::move(order);
+        }
+    }
 }
 
 namespace {
@@ -12195,6 +12250,7 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                     pit != form_->field_pages_.end())
                 widget_page_id = page_id_of(pit->second);
             append_widget(d, fp, field.Rect(), widget_page_id);
+            AddCalculateAction(d, fp);
             field_obj_id = next_id++;
             foundation::pdf_writer_incremental::DirtyObject obj;
             obj.id = field_obj_id;

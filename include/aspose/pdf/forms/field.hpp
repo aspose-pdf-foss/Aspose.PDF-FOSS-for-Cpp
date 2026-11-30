@@ -42,11 +42,19 @@ public:
 
     // ---- Methods ----
 
-    // Recompute calc-order field values (PDF §12.7.5.7 /CO entry).
-    // v1 returns true unconditionally — calc-order propagation
-    // lands when the Form save-through beat (F8) wires the
-    // Catalog /AcroForm /CO entries.
+    // Recompute this field's value from its calculation script (/AA /C,
+    // §12.6.3): Acrobat's AFSimple_Calculate (SUM, AVG, PRD, MIN, MAX over
+    // named fields) and simplified field notation (/** BVCALC a + b * 2
+    // EVCALC **/: numbers, field names, + - * / and parentheses). Field
+    // values that are empty or not numbers count as 0. Returns false when
+    // the field has no script, the script is not one of these forms, or a
+    // division by zero occurs; the value is then left alone.
     bool Recalculate();
+
+    // The field's calculation script ("" = none). Read from /AA /C on load;
+    // a new field's script is written as a JavaScript action at Save.
+    const std::string& CalculationScript() const noexcept;
+    void CalculationScript(std::string value);
 
     // Flatten the field into the page content stream. It leaves its
     // form at once; the next Save draws its widgets into their pages and
@@ -143,6 +151,7 @@ private:
     double max_font_size_ = 0.0;
     double min_font_size_ = 0.0;
     int tab_order_ = 0;
+    std::string calculation_script_;
 
     // Owned widget renditions when the field is shared across
     // pages. The "default" rendition is always this Field itself
