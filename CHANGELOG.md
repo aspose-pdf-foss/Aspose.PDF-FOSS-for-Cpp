@@ -78,6 +78,12 @@ may change in any release.
   that many pixels (the page is stretched to fill them); they used to keep the size only as a
   property and render at the resolution. `PdfConverter::GetNextImage`, `SaveAsTIFF` and
   `SaveAsTIFFClassF` with a `PageSize` now use it.
+- Form field decoration: `Characteristics::Background`/`Border` colours (`/MK /BG`, `/BC`) and
+  the annotation `Border` width and style (`/BS`: solid, dashed, beveled, inset, underline) are
+  written for new fields and drawn in their generated appearances. Loaded widgets expose their
+  `/MK` and `/BS` through the same properties, are redrawn with them, and are rewritten when
+  changed. `FormFieldFacade` gains `BorderColor`/`BackgroundColor`, and
+  `FormEditor::DecorateField` applies them with the border width and style.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 

@@ -12,6 +12,10 @@ int FormFieldFacade::BorderStyle() const noexcept { return border_style_; }
 void FormFieldFacade::BorderStyle(int value) noexcept { border_style_ = value; }
 
 float FormFieldFacade::BorderWidth() const noexcept { return border_width_; }
+const Aspose::Pdf::Color& FormFieldFacade::BorderColor() const noexcept { return border_color_; }
+void FormFieldFacade::BorderColor(Aspose::Pdf::Color value) noexcept { border_color_ = std::move(value); }
+const Aspose::Pdf::Color& FormFieldFacade::BackgroundColor() const noexcept { return background_color_; }
+void FormFieldFacade::BackgroundColor(Aspose::Pdf::Color value) noexcept { background_color_ = std::move(value); }
 void FormFieldFacade::BorderWidth(float value) noexcept {
     border_width_ = value;
 }

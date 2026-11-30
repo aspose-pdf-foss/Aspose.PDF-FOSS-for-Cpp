@@ -21,6 +21,20 @@ inline constexpr const char* kTextBaseFont = "Helvetica";
 inline constexpr const char* kCheckFontKey = "ZaDb";
 inline constexpr const char* kCheckBaseFont = "ZapfDingbats";
 
+// Widget chrome (§12.5.6.19 /MK, §12.5.4 /BS): background, border colour,
+// width and style. The default is the generators' standard look, a white
+// box with a 1pt black solid border.
+struct Chrome {
+    bool has_background = true;
+    double background[3] = {1.0, 1.0, 1.0};
+    bool has_border = true;
+    double border[3] = {0.0, 0.0, 0.0};
+    double width = 1.0;
+    // 'S' solid, 'D' dashed, 'B' beveled, 'I' inset, 'U' underline.
+    char style = 'S';
+    std::vector<double> dash = {3.0};
+};
+
 // Escape '(', ')' and '\' for a PDF literal string.
 std::string EscapeLiteral(const std::string& s);
 
@@ -31,16 +45,19 @@ std::string TextBox(double w, double h, const std::string& value);
 // List box: one option per line, the `selected` row (0-based; -1 = none)
 // highlighted.
 std::string ListBox(double w, double h,
-                    const std::vector<std::string>& options, int selected);
+                    const std::vector<std::string>& options, int selected,
+                    const Chrome& chrome = Chrome{});
 
 // Check box: the box outline, plus a green check mark when `on`.
-std::string CheckBox(double w, double h, bool on);
+std::string CheckBox(double w, double h, bool on, const Chrome& chrome = Chrome{});
 
-// Radio button: an outer ring, plus a filled inner dot when `on`.
-std::string RadioButton(double w, double h, bool on);
+// Radio button: an outer ring (border colour and width, background inside),
+// plus a filled inner dot when `on`.
+std::string RadioButton(double w, double h, bool on, const Chrome* chrome = nullptr);
 
-// Push button: filled box with a centred white caption ("Button" if empty).
-std::string PushButton(double w, double h, const std::string& caption);
+// Push button: filled box with a centred white caption ("Button" if empty);
+// with `chrome`, its background and border instead, and a black caption.
+std::string PushButton(double w, double h, const std::string& caption, const Chrome* chrome = nullptr);
 
 // ---- Text layout -------------------------------------------------------------
 
@@ -98,6 +115,6 @@ struct TextLayoutStyle {
 // `style` (wrapped when multi-line, one cell per character for comb),
 // clipped to the box.
 std::string TextField(double w, double h, const std::string& value,
-                      const TextLayoutStyle& style);
+                      const TextLayoutStyle& style, const Chrome& chrome = Chrome{});
 
 }  // namespace foundation::field_appearance

@@ -14,10 +14,47 @@ namespace {
 // A 1pt black field border + white background, drawn in widget-local space,
 // so every field is visibly outlined in any viewer (not reliant on the viewer
 // painting /MK chrome).
-void FieldChrome(std::ostringstream& cs, double w, double h) {
-    cs << "1 1 1 rg 0 0 " << w << ' ' << h << " re f\n"     // white fill
-       << "0 G 1 w 0.5 0.5 " << (w - 1.0) << ' ' << (h - 1.0)
-       << " re S\n";                                       // black border
+void FieldChrome(std::ostringstream& cs, double w, double h, const Chrome& c = Chrome{}) {
+    auto rgb = [&](const double* v, const char* op) {
+        cs << v[0] << ' ' << v[1] << ' ' << v[2] << ' ' << op << '\n';
+    };
+    if (c.has_background) {
+        rgb(c.background, "rg");
+        cs << "0 0 " << w << ' ' << h << " re f\n";
+    }
+    const double b = c.width;
+    if (!c.has_border || b <= 0.0) return;
+    if (c.style == 'U') {  // a line along the bottom only
+        rgb(c.border, "RG");
+        cs << b << " w 0 " << b / 2 << " m " << w << ' ' << b / 2 << " l S\n";
+        return;
+    }
+    if (c.style == 'B' || c.style == 'I') {
+        // Two L-shaped bands inside the border: light along the top-left,
+        // dark along the bottom-right (§12.5.4, Table 166).
+        const double light[3] = {c.style == 'B' ? 1.0 : 0.5, c.style == 'B' ? 1.0 : 0.5,
+                                 c.style == 'B' ? 1.0 : 0.5};
+        double dark[3] = {0.75, 0.75, 0.75};
+        if (c.style == 'B' && c.has_background)
+            for (int i = 0; i < 3; ++i) dark[i] = c.background[i] * 0.5;
+        rgb(light, "rg");
+        cs << b << ' ' << b << " m " << b << ' ' << h - b << " l " << w - b << ' ' << h - b << " l "
+           << w - 2 * b << ' ' << h - 2 * b << " l " << 2 * b << ' ' << h - 2 * b << " l " << 2 * b << ' '
+           << 2 * b << " l f\n";
+        rgb(dark, "rg");
+        cs << w - b << ' ' << h - b << " m " << w - b << ' ' << b << " l " << b << ' ' << b << " l "
+           << 2 * b << ' ' << 2 * b << " l " << w - 2 * b << ' ' << 2 * b << " l " << w - 2 * b << ' '
+           << h - 2 * b << " l f\n";
+    }
+    rgb(c.border, "RG");
+    cs << b << " w ";
+    if (c.style == 'D') {
+        cs << '[';
+        for (double d : c.dash) cs << d << ' ';
+        cs << "] 0 d ";
+    }
+    cs << b / 2 << ' ' << b / 2 << ' ' << (w - b) << ' ' << (h - b) << " re S\n";
+    if (c.style == 'D') cs << "[] 0 d\n";
 }
 
 // Circle of radius r centred on (cx, cy) as four Bezier arcs, closed by `op`
@@ -171,16 +208,19 @@ std::vector<std::string> WrapText(const std::string& text, double max_width,
 }
 
 std::string TextField(double w, double h, const std::string& value,
-                      const TextLayoutStyle& st) {
+                      const TextLayoutStyle& st, const Chrome& chrome) {
     std::ostringstream cs;
     cs << "q\n";
-    FieldChrome(cs, w, h);
+    FieldChrome(cs, w, h, chrome);
     cs << "0 0 " << w << " " << h << " re W n\n";
     if (value.empty()) {
         cs << "Q\n";
         return cs.str();
     }
-    constexpr double kPad = 2.0, kMinSize = 4.0, kLeading = 1.15;
+    constexpr double kMinSize = 4.0, kLeading = 1.15;
+    // Text clears the border (twice its width for the bevelled styles).
+    const double border = chrome.has_border ? chrome.width : 0.0;
+    const double kPad = 1.0 + ((chrome.style == 'B' || chrome.style == 'I') ? 2 * border : border);
     const double inner_w = std::max(1.0, w - 2 * kPad);
     const double inner_h = std::max(1.0, h - 2 * kPad);
     const bool comb = st.comb && st.max_len > 0 && !st.multiline;
@@ -253,10 +293,11 @@ std::string TextField(double w, double h, const std::string& value,
 }
 
 std::string ListBox(double w, double h,
-                    const std::vector<std::string>& options, int selected) {
+                    const std::vector<std::string>& options, int selected,
+                    const Chrome& chrome) {
     std::ostringstream cs;
     cs << "q\n";
-    FieldChrome(cs, w, h);
+    FieldChrome(cs, w, h, chrome);
     cs << "0 0 " << w << " " << h << " re W n\n";
     const double fs = 11.0, lh = fs * 1.3;
     double y = h - lh + 2.0;
@@ -273,10 +314,10 @@ std::string ListBox(double w, double h,
     return cs.str();
 }
 
-std::string CheckBox(double w, double h, bool on) {
+std::string CheckBox(double w, double h, bool on, const Chrome& chrome) {
     std::ostringstream cs;
     cs << "q\n";
-    FieldChrome(cs, w, h);  // always show the box outline
+    FieldChrome(cs, w, h, chrome);
     if (on) {
         // Green vector check mark — drawn with strokes rather than the
         // ZapfDingbats glyph so it renders in any engine.
@@ -289,19 +330,38 @@ std::string CheckBox(double w, double h, bool on) {
     return cs.str();
 }
 
-std::string RadioButton(double w, double h, bool on) {
+std::string RadioButton(double w, double h, bool on, const Chrome* chrome) {
     std::ostringstream cs;
     const double cx = w / 2.0, cy = h / 2.0, rad = std::min(w, h) / 2.0;
-    cs << "q\n0 g\n0.8 w\n";
-    CirclePath(cs, cx, cy, rad - 1.0, "S");   // outer ring
+    cs << "q\n";
+    if (chrome != nullptr && chrome->has_background) {
+        cs << chrome->background[0] << ' ' << chrome->background[1] << ' ' << chrome->background[2] << " rg\n";
+        CirclePath(cs, cx, cy, rad - 0.5, "f");
+    }
+    if (chrome == nullptr) {
+        cs << "0 G\n0.8 w\n";
+        CirclePath(cs, cx, cy, rad - 1.0, "S");   // outer ring
+    } else if (chrome->has_border && chrome->width > 0) {
+        cs << chrome->border[0] << ' ' << chrome->border[1] << ' ' << chrome->border[2] << " RG\n"
+           << chrome->width << " w\n";
+        CirclePath(cs, cx, cy, rad - chrome->width / 2.0, "S");
+    }
+    cs << "0 g\n";
     if (on) CirclePath(cs, cx, cy, rad * 0.5, "f");  // inner dot
     cs << "Q\n";
     return cs.str();
 }
 
-std::string PushButton(double w, double h, const std::string& caption) {
+std::string PushButton(double w, double h, const std::string& caption, const Chrome* chrome) {
     const std::string cap = caption.empty() ? std::string("Button") : caption;
     std::ostringstream bc;
+    if (chrome != nullptr) {
+        bc << "q\n";
+        FieldChrome(bc, w, h, *chrome);
+        bc << "0 g BT /Helv 13 Tf " << (w / 2.0 - cap.size() * 3.6) << ' ' << (h / 2.0 - 5.0) << " Td ("
+           << EscapeLiteral(cap) << ") Tj ET Q\n";
+        return bc.str();
+    }
     bc << "q 0.18 0.20 0.45 rg 0 0 " << w << ' ' << h
        << " re f 1 1 1 rg BT /Helv 13 Tf "
        << (w / 2.0 - cap.size() * 3.6) << ' ' << (h / 2.0 - 5.0)

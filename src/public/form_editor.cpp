@@ -1,5 +1,9 @@
 #include <aspose/pdf/facades/form_editor.hpp>
 
+#include <aspose/pdf/annotations/border.hpp>
+#include <aspose/pdf/annotations/border_style.hpp>
+#include <aspose/pdf/annotations/characteristics.hpp>
+
 #include <utility>
 #include <vector>
 
@@ -468,7 +472,8 @@ namespace {
 
 // Apply the facade's set properties to one field: font and size (its
 // DefaultAppearance), horizontal alignment, push-button caption, choice
-// items, and position (Position = [llx, lly, urx, ury]).
+// items, border width / style / colour, background colour, and position
+// (Position = [llx, lly, urx, ury]).
 void Decorate(Field& f, const FormFieldFacade& facade, bool font_set) {
     using namespace Aspose::Pdf::Forms;
     auto da = f.DefaultAppearance();
@@ -497,6 +502,12 @@ void Decorate(Field& f, const FormFieldFacade& facade, bool font_set) {
         for (const auto& e : existing) ch->DeleteOption(e);
         for (const auto& item : facade.Items()) ch->AddOption(item);
     }
+    if (facade.BorderWidth() >= 0.0f) f.Border().Width(static_cast<int>(facade.BorderWidth() + 0.5f));
+    if (facade.BorderStyle() >= FormFieldFacade::BorderStyleSolid &&
+        facade.BorderStyle() <= FormFieldFacade::BorderStyleUnderline)
+        f.Border().Style(static_cast<Aspose::Pdf::Annotations::BorderStyle>(facade.BorderStyle()));
+    if (facade.BorderColor().A() > 0.0) f.Characteristics().Border(facade.BorderColor());
+    if (facade.BackgroundColor().A() > 0.0) f.Characteristics().Background(facade.BackgroundColor());
     const auto& pos = facade.Position();
     if (pos.size() == 4)
         f.Rect(Aspose::Pdf::Rectangle(pos[0], pos[1], pos[2], pos[3], true));

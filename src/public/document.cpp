@@ -9061,6 +9061,8 @@ int VAlignOf(const Aspose::Pdf::Forms::TextBoxField& tx) {
 // field flags, text-box options, quadding, rectangle, annotation flags and
 // choice options. Snapshotted at load; a difference at Save means the field
 // was edited (beyond its value).
+std::string DecorKey(const Aspose::Pdf::Forms::Field* fp);
+
 std::string FieldAttrsKey(const Aspose::Pdf::Forms::Field* fp) {
     namespace F = Aspose::Pdf::Forms;
     std::ostringstream k;
@@ -9074,7 +9076,7 @@ std::string FieldAttrsKey(const Aspose::Pdf::Forms::Field* fp) {
         k << tx->Multiline() << tx->ForceCombs() << ' ' << tx->MaxLen() << ' '
           << VAlignOf(*tx);
     k << '\x1f' << fp->DefaultAppearance().FontName() << ' '
-      << fp->DefaultAppearance().FontSize() << '\x1f';
+      << fp->DefaultAppearance().FontSize() << '\x1f' << DecorKey(fp) << '\x1f';
     if (auto* ch = dynamic_cast<F::ChoiceField*>(const_cast<F::Field*>(fp))) {
         auto& opts = ch->Options();
         for (int i = 0; i < opts.Count(); ++i) k << opts[i].Value() << '\x1e';
@@ -9270,6 +9272,132 @@ void ApplyActionEdit(foundation::objects::Dict& w, const ActionEditView& e,
 
 // Write a loaded field's widget-level attributes into widget `w`: /F, and
 // /Rect when `with_rect` (and the field's rectangle is not empty).
+// ---- widget chrome (/MK colours, /BS border) ---------------------------------
+
+// A /MK colour array (gray, RGB or CMYK, §12.5.6.19) as RGB; false when
+// absent or empty (transparent).
+bool MkColour(const foundation::objects::Value* v, double out[3]) {
+    const auto* a = v ? std::get_if<foundation::objects::Array>(&v->v) : nullptr;
+    if (a == nullptr || a->items.empty()) return false;
+    std::vector<double> c;
+    for (const auto& it : a->items) {
+        if (const auto* d = std::get_if<double>(&it.v)) c.push_back(*d);
+        else if (const auto* i = std::get_if<std::int64_t>(&it.v)) c.push_back(static_cast<double>(*i));
+    }
+    if (c.size() == 1) { out[0] = out[1] = out[2] = c[0]; return true; }
+    if (c.size() == 3) { for (int k = 0; k < 3; ++k) out[k] = c[static_cast<std::size_t>(k)]; return true; }
+    if (c.size() == 4) {
+        for (int k = 0; k < 3; ++k) out[k] = (1 - c[static_cast<std::size_t>(k)]) * (1 - c[3]);
+        return true;
+    }
+    return false;
+}
+
+// The chrome a widget dictionary asks for: /MK /BG and /BC (none when
+// absent), /BS /W /S /D, else the /Border array's width.
+foundation::field_appearance::Chrome ChromeOfWidget(const foundation::objects::Dict& w,
+                                                    const foundation::objects::Dump& dump) {
+    foundation::field_appearance::Chrome c;
+    c.has_background = false;
+    c.has_border = false;
+    if (const auto* mkv = DictGet(w, "MK")) {
+        const auto mk = ResolveDictCopy(*mkv, dump);
+        c.has_background = MkColour(DictGet(mk, "BG"), c.background);
+        c.has_border = MkColour(DictGet(mk, "BC"), c.border);
+    }
+    auto number = [](const foundation::objects::Value& v, double dflt) {
+        if (const auto* d = std::get_if<double>(&v.v)) return *d;
+        if (const auto* i = std::get_if<std::int64_t>(&v.v)) return static_cast<double>(*i);
+        return dflt;
+    };
+    if (const auto* bsv = DictGet(w, "BS")) {
+        const auto bs = ResolveDictCopy(*bsv, dump);
+        if (const auto* wv = DictGet(bs, "W")) c.width = number(*wv, 1.0);
+        if (const auto* sv = DictGet(bs, "S"))
+            if (const auto* n = std::get_if<std::string>(&sv->v); n && !n->empty()) c.style = (*n)[0];
+        if (const auto* dv = DictGet(bs, "D"))
+            if (const auto* da = std::get_if<foundation::objects::Array>(&dv->v); da && !da->items.empty()) {
+                c.dash.clear();
+                for (const auto& it : da->items) c.dash.push_back(number(it, 3.0));
+            }
+    } else if (const auto* bv = DictGet(w, "Border")) {
+        if (const auto* ba = std::get_if<foundation::objects::Array>(&bv->v); ba && ba->items.size() >= 3)
+            c.width = number(ba->items[2], 1.0);
+    }
+    return c;
+}
+
+char BorderStyleLetter(Aspose::Pdf::Annotations::BorderStyle s) {
+    using B = Aspose::Pdf::Annotations::BorderStyle;
+    switch (s) {
+        case B::Dashed: return 'D';
+        case B::Beveled: return 'B';
+        case B::Inset: return 'I';
+        case B::Underline: return 'U';
+        default: return 'S';
+    }
+}
+
+// The chrome of a field's own settings (Characteristics colours, Border
+// width and style). `standard` = a new field: empty colours mean the
+// standard white background and black border rather than none.
+foundation::field_appearance::Chrome ChromeOfField(const Aspose::Pdf::Forms::Field* fp, bool standard) {
+    foundation::field_appearance::Chrome c;
+    const auto& ch = fp->Characteristics();
+    auto take = [](const Aspose::Pdf::Color& col, double out[3]) {
+        const Rgba rgba = ColorAccess::Of(col);
+        if (rgba.a <= 0.0) return false;
+        out[0] = rgba.r; out[1] = rgba.g; out[2] = rgba.b;
+        return true;
+    };
+    if (!take(ch.Background(), c.background)) c.has_background = standard;
+    if (!take(ch.Border(), c.border)) c.has_border = standard;
+    c.width = fp->Border().Width();
+    c.style = BorderStyleLetter(fp->Border().Style());
+    return c;
+}
+
+// Write a field's chrome into a widget: /BS << /W /S [/D] >> and /MK /BG,
+// /BC (other /MK entries, e.g. captions, kept).
+void WriteChrome(foundation::objects::Dict& w, const foundation::field_appearance::Chrome& c,
+                 const foundation::objects::Dump* dump) {
+    auto rgb_array = [](const double* v) {
+        foundation::objects::Array a;
+        for (int k = 0; k < 3; ++k) { foundation::objects::Value x; x.v = v[k]; a.items.push_back(std::move(x)); }
+        foundation::objects::Value out; out.v = std::move(a);
+        return out;
+    };
+    foundation::objects::Dict mk;
+    if (const auto* mkv = DictGet(w, "MK"))
+        mk = dump ? ResolveDictCopy(*mkv, *dump)
+                  : (std::get_if<foundation::objects::Dict>(&mkv->v) ? *std::get_if<foundation::objects::Dict>(&mkv->v)
+                                                                     : foundation::objects::Dict{});
+    if (c.has_background) SetDictKey(mk, "BG", rgb_array(c.background)); else EraseDictKey(mk, "BG");
+    if (c.has_border) SetDictKey(mk, "BC", rgb_array(c.border)); else EraseDictKey(mk, "BC");
+    { foundation::objects::Value v; v.v = std::move(mk); SetDictKey(w, "MK", std::move(v)); }
+    foundation::objects::Dict bs;
+    { foundation::objects::Value v; v.v = c.width; bs.entries.emplace_back("W", std::move(v)); }
+    bs.entries.emplace_back("S", PageNameValue(std::string(1, c.style).c_str()));
+    if (c.style == 'D') {
+        foundation::objects::Array d;
+        for (double x : c.dash) { foundation::objects::Value v; v.v = x; d.items.push_back(std::move(v)); }
+        foundation::objects::Value v; v.v = std::move(d);
+        bs.entries.emplace_back("D", std::move(v));
+    }
+    foundation::objects::Value v; v.v = std::move(bs);
+    SetDictKey(w, "BS", std::move(v));
+    EraseDictKey(w, "Border");
+}
+
+// The decoration part of a field, to tell whether it changed since load.
+std::string DecorKey(const Aspose::Pdf::Forms::Field* fp) {
+    const auto c = ChromeOfField(fp, false);
+    std::ostringstream k;
+    k << c.has_background << c.background[0] << ' ' << c.background[1] << ' ' << c.background[2] << '|'
+      << c.has_border << c.border[0] << ' ' << c.border[1] << ' ' << c.border[2] << '|' << c.width << c.style;
+    return k.str();
+}
+
 void ApplyWidgetAttrs(foundation::objects::Dict& w,
                       const Aspose::Pdf::Forms::Field* fp, bool with_rect) {
     const auto f = static_cast<std::int64_t>(fp->Flags());
@@ -9566,6 +9694,24 @@ void Document::LoadAcroFormFields(Aspose::Pdf::Forms::Form& form) {
         if (const auto* fv = DictGet(*fdict, "F"))
             raw->Flags(static_cast<Aspose::Pdf::Annotations::AnnotationFlags>(
                 ReadInt(fv, 0)));
+        {
+            // Decoration (/MK colours, /BS border) of the first widget.
+            foundation::objects::Dict w0 = *fdict;
+            if (const auto* kv = DictGet(*fdict, "Kids"))
+                if (const auto* ka = std::get_if<foundation::objects::Array>(&kv->v); ka && !ka->items.empty())
+                    w0 = ResolveDictCopy(ka->items.front(), dump);
+            const auto c = ChromeOfWidget(w0, dump);
+            if (c.has_background)
+                raw->Characteristics().Background(
+                    Aspose::Pdf::Color::FromRgb(c.background[0], c.background[1], c.background[2]));
+            if (c.has_border)
+                raw->Characteristics().Border(Aspose::Pdf::Color::FromRgb(c.border[0], c.border[1], c.border[2]));
+            raw->Border().Width(static_cast<int>(c.width + 0.5));
+            using BS = Aspose::Pdf::Annotations::BorderStyle;
+            raw->Border().Style(c.style == 'D' ? BS::Dashed : c.style == 'B' ? BS::Beveled
+                                : c.style == 'I' ? BS::Inset : c.style == 'U' ? BS::Underline : BS::Solid);
+            form.loaded_decor_[raw] = DecorKey(raw);
+        }
         form.loaded_values_[raw] = FieldEffectiveValue(raw);
         form.loaded_attrs_[raw] = FieldAttrsKey(raw);
         form.fields_.push_back(raw);
@@ -10859,6 +11005,7 @@ std::vector<std::byte> Document::AppendFlattenUpdate(
         std::string content;
         const char* font_key = fa::kTextFontKey;
         const char* base_font = fa::kTextBaseFont;
+        const fa::Chrome chrome = ChromeOfWidget(widget, dump);
         if (ft == "Tx" || ft == "Ch") {
             FileTextStyle fs = FileFieldTextStyle(widget, dump, acroform);
             std::string val = ReadStrOrName(inherited(widget, "V"));
@@ -10866,16 +11013,16 @@ std::vector<std::byte> Document::AppendFlattenUpdate(
             return add_stream(
                 MakeAppearanceHeaderWithFont(w, h, fs.style.font_key,
                                              std::move(fs.font)),
-                fa::TextField(w, h, val, fs.style));
+                fa::TextField(w, h, val, fs.style, chrome));
         } else if (ft == "Btn") {
             const std::string as = ReadStrOrName(DictGet(widget, "AS"));
             const bool on = !as.empty() && as != "Off";
             if (ff & (1LL << 16)) {
-                content = fa::PushButton(w, h, "");
+                content = fa::PushButton(w, h, "", &chrome);
             } else if (ff & (1LL << 15)) {
-                content = fa::RadioButton(w, h, on);
+                content = fa::RadioButton(w, h, on, &chrome);
             } else {
-                content = fa::CheckBox(w, h, on);
+                content = fa::CheckBox(w, h, on, chrome);
                 font_key = fa::kCheckFontKey;
                 base_font = fa::kCheckBaseFont;
             }
@@ -11304,17 +11451,18 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
         if (w <= 0.0 || h <= 0.0) return;
         namespace F = Aspose::Pdf::Forms;
         foundation::objects::Dict ap;
+        const fa::Chrome chrome = ChromeOfWidget(wd, dump);
         const bool radio = dynamic_cast<F::RadioButtonField*>(fp) != nullptr;
         if (radio || dynamic_cast<F::CheckboxField*>(fp) != nullptr) {
             const std::uint32_t on_id =
-                radio ? emit_ap(w, h, fa::RadioButton(w, h, true),
+                radio ? emit_ap(w, h, fa::RadioButton(w, h, true, &chrome),
                                 fa::kTextFontKey, fa::kTextBaseFont)
-                      : emit_ap(w, h, fa::CheckBox(w, h, true),
+                      : emit_ap(w, h, fa::CheckBox(w, h, true, chrome),
                                 fa::kCheckFontKey, fa::kCheckBaseFont);
             const std::uint32_t off_id =
-                radio ? emit_ap(w, h, fa::RadioButton(w, h, false),
+                radio ? emit_ap(w, h, fa::RadioButton(w, h, false, &chrome),
                                 fa::kTextFontKey, fa::kTextBaseFont)
-                      : emit_ap(w, h, fa::CheckBox(w, h, false),
+                      : emit_ap(w, h, fa::CheckBox(w, h, false, chrome),
                                 fa::kCheckFontKey, fa::kCheckBaseFont);
             foundation::objects::Dict n;
             n.entries.emplace_back(state, ref_v(on_id));
@@ -11333,9 +11481,9 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                 auto& opts = lb->Options();
                 for (int oi = 0; oi < opts.Count(); ++oi)
                     names.push_back(opts[oi].Value());
-                content = fa::ListBox(w, h, names, lb->Selected());
+                content = fa::ListBox(w, h, names, lb->Selected(), chrome);
             } else if (auto* btn = dynamic_cast<F::ButtonField*>(fp)) {
-                content = fa::PushButton(w, h, btn->NormalCaption());
+                content = fa::PushButton(w, h, btn->NormalCaption(), &chrome);
             } else {
                 // Text: laid out per the field's own /DA, /Q and flags.
                 std::string val = fp->Value();
@@ -11350,7 +11498,7 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                 const std::uint32_t id = next_id++;
                 foundation::pdf_writer_incremental::DirtyObject d;
                 ap_bodies.push_back(std::make_unique<std::vector<std::byte>>());
-                const std::string body = fa::TextField(w, h, val, fs.style);
+                const std::string body = fa::TextField(w, h, val, fs.style, chrome);
                 ap_bodies.back()->assign(
                     reinterpret_cast<const std::byte*>(body.data()),
                     reinterpret_cast<const std::byte*>(body.data()) +
@@ -11408,6 +11556,8 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
         ApplyFieldAttrs(d, fp, &loaded_dr_faces);
         const bool merged_widget = DictGet(d, "Kids") == nullptr;
         if (merged_widget) ApplyWidgetAttrs(d, fp, true);
+        const bool decor_changed = DecorKey(fp) != form_->loaded_decor_[fp];
+        if (merged_widget && decor_changed) WriteChrome(d, ChromeOfField(fp, false), &dump);
         const auto action_edit = form_->action_edits_.find(fp);
         if (merged_widget && action_edit != form_->action_edits_.end())
             ApplyActionEdit(d, ViewOf(action_edit->second), &dump);
@@ -11434,6 +11584,7 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                     if (kd == nullptr) continue;
                     foundation::objects::Dict kw = *kd;
                     ApplyWidgetAttrs(kw, fp, first_kid);
+                    if (decor_changed) WriteChrome(kw, ChromeOfField(fp, false), &dump);
                     first_kid = false;
                     if (action_edit != form_->action_edits_.end())
                         ApplyActionEdit(kw, ViewOf(action_edit->second), &dump);
@@ -11562,14 +11713,15 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
             "DA", str_v(is_checkbox ? std::string("/ZaDb 0 Tf 0 g")
                                         : da_of(new_text_style(fp))));
         wd.entries.emplace_back("F", int_v(4));  // Print
-        if (w <= 0.0 || h <= 0.0) return;
+        const fa::Chrome chrome = ChromeOfField(fp, true);
+        if (w <= 0.0 || h <= 0.0) { WriteChrome(wd, chrome, nullptr); return; }
         foundation::objects::Dict ap;
         if (is_checkbox) {
             const std::uint32_t yes =
-                emit_ap(w, h, fa::CheckBox(w, h, true), "ZaDb",
+                emit_ap(w, h, fa::CheckBox(w, h, true, chrome), "ZaDb",
                         "ZapfDingbats");
             const std::uint32_t off =
-                emit_ap(w, h, fa::CheckBox(w, h, false), "ZaDb",
+                emit_ap(w, h, fa::CheckBox(w, h, false, chrome), "ZaDb",
                         "ZapfDingbats");
             foundation::objects::Dict n;
             n.entries.emplace_back(on_state, ref_v(yes));
@@ -11584,14 +11736,17 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
                 names.push_back(opts[oi].Value());
             ap.entries.emplace_back(
                 "N", ref_v(emit_ap(w, h,
-                                   fa::ListBox(w, h, names, lb->Selected()),
+                                   fa::ListBox(w, h, names, lb->Selected(), chrome),
                                    "Helv", "Helvetica")));
         } else if (auto* btn =
                        dynamic_cast<Aspose::Pdf::Forms::ButtonField*>(fp)) {
-            // Push button: filled box + centred white caption.
+            // Push button: filled box + centred white caption, or the
+            // field's own colours when it has any.
+            const fa::Chrome own = ChromeOfField(fp, false);
+            const bool styled = own.has_background || own.has_border;
             ap.entries.emplace_back(
                 "N", ref_v(emit_ap(w, h,
-                                   fa::PushButton(w, h, btn->NormalCaption()),
+                                   fa::PushButton(w, h, btn->NormalCaption(), styled ? &own : nullptr),
                                    "Helv", "Helvetica")));
         } else {
             std::string val = fp->Value();
@@ -11601,21 +11756,12 @@ std::vector<std::byte> Document::AppendAcroFormFieldsUpdate(
             dr_faces[st.font_key] = st.metrics.base_font;
             ap.entries.emplace_back(
                 "N", ref_v(emit_ap(w, h,
-                                   fa::TextField(w, h, shown_value(fp, val), st),
+                                   fa::TextField(w, h, shown_value(fp, val), st, chrome),
                                    st.font_key.c_str(),
                                    st.metrics.base_font.c_str())));
         }
         wd.entries.emplace_back("AP", dict_v(std::move(ap)));
-        foundation::objects::Dict bs;
-        bs.entries.emplace_back("W", real_v(1.0));
-        bs.entries.emplace_back("S", PageNameValue("S"));
-        wd.entries.emplace_back("BS", dict_v(std::move(bs)));
-        foundation::objects::Dict mk;
-        foundation::objects::Array bg;
-        for (int i = 0; i < 3; ++i) bg.items.push_back(real_v(1.0));
-        { foundation::objects::Value v; v.v = std::move(bg);
-          mk.entries.emplace_back("BG", std::move(v)); }
-        wd.entries.emplace_back("MK", dict_v(std::move(mk)));
+        WriteChrome(wd, chrome, nullptr);
         if (auto ae = form_->action_edits_.find(fp);
                 ae != form_->action_edits_.end())
             ApplyActionEdit(wd, ViewOf(ae->second), nullptr);

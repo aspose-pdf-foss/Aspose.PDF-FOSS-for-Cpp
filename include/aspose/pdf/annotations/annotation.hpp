@@ -98,6 +98,7 @@ public:
     void ActiveState(std::string value) noexcept;
 
     const Annotations::Characteristics& Characteristics() const noexcept;
+    Annotations::Characteristics& Characteristics() noexcept;
 
     TextAlignment Alignment() const noexcept;
     void Alignment(TextAlignment value) noexcept;

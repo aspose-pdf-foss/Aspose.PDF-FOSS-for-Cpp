@@ -12,8 +12,8 @@
 // the pinned Aspose.PDF 26.4.0 assembly).
 //
 // Phased drops:
-//   * BorderColor / TextColor / BackgroundColor / BackgroudColor —
-//     System.Drawing.Color cascade.
+//   * TextColor / BackgroudColor (canonical typo alias) — System.Drawing
+//     cascade. BorderColor and BackgroundColor take Aspose::Pdf::Color.
 //   * Box — System.Drawing.Rectangle cascade (the .NET drawing rect,
 //     not Aspose.Pdf.Rectangle).
 // =============================================================================
@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include <aspose/pdf/color.hpp>
 #include <aspose/pdf/facades/encoding_type.hpp>
 #include <aspose/pdf/facades/font_style.hpp>
 
@@ -71,6 +72,11 @@ public:
     void BorderStyle(int value) noexcept;
     float BorderWidth() const noexcept;
     void BorderWidth(float value) noexcept;
+    // Border and background colours; an empty Color leaves the field's own.
+    const Aspose::Pdf::Color& BorderColor() const noexcept;
+    void BorderColor(Aspose::Pdf::Color value) noexcept;
+    const Aspose::Pdf::Color& BackgroundColor() const noexcept;
+    void BackgroundColor(Aspose::Pdf::Color value) noexcept;
 
     FontStyle Font() const noexcept;
     void Font(FontStyle value) noexcept;
@@ -104,6 +110,8 @@ public:
 private:
     int border_style_ = BorderStyleUndefined;
     float border_width_ = BorderWidthUndefined;
+    Aspose::Pdf::Color border_color_{};
+    Aspose::Pdf::Color background_color_{};
     FontStyle font_ = FontStyle{};
     // Font() was set explicitly (DecorateField applies the font only then).
     bool font_set_ = false;

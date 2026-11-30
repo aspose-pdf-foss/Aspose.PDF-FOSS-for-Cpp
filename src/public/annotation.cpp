@@ -118,6 +118,7 @@ void Annotation::ActiveState(std::string v) noexcept {
 const Characteristics& Annotation::Characteristics() const noexcept {
     return characteristics_;
 }
+Characteristics& Annotation::Characteristics() noexcept { return characteristics_; }
 
 TextAlignment Annotation::Alignment() const noexcept {
     return alignment_;
