@@ -38,6 +38,8 @@ may change in any release.
   fax PDFs) and uncompressed mode, in both one- and two-dimensional rows. EOLs are accepted even
   when `/EndOfLine` is false, and the return-to-control sequence ends the data. Such images used
   to render blank.
+- Embedded CFF fonts (`/FontFile3`) whose charset is one of the predefined ISOAdobe, Expert or
+  ExpertSubset charsets; they used to fail to load.
 
 ### Fixed
 

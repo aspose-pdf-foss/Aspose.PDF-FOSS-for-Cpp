@@ -596,6 +596,45 @@ std::vector<std::uint32_t> ParseCharset(
     return out;
 }
 
+// Predefined charsets (Adobe TN 5176 Appendix C), selected by a Top
+// DICT charset offset of 0 (ISOAdobe: gid i is SID i), 1 (Expert) or 2
+// (ExpertSubset). A font with fewer glyphs uses the leading entries.
+std::vector<std::uint32_t> PredefinedCharset(int which, std::uint32_t num_glyphs) {
+    static constexpr std::uint16_t kExpert[166] = {
+        0, 1, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99,
+        239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 252,
+        253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 109, 110,
+        267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282,
+        283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298,
+        299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314,
+        315, 316, 317, 318, 158, 155, 163, 319, 320, 321, 322, 323, 324, 325, 326, 150,
+        164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340,
+        341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356,
+        357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372,
+        373, 374, 375, 376, 377, 378};
+    static constexpr std::uint16_t kExpertSubset[87] = {
+        0, 1, 231, 232, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242,
+        243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 253, 254, 255, 256, 257,
+        258, 259, 260, 261, 262, 263, 264, 265, 266, 109, 110, 267, 268, 269, 270, 272,
+        300, 301, 302, 305, 314, 315, 158, 155, 163, 320, 321, 322, 323, 324, 325, 326,
+        150, 164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339,
+        340, 341, 342, 343, 344, 345, 346};
+    std::vector<std::uint32_t> out;
+    out.reserve(num_glyphs);
+    for (std::uint32_t gid = 0; gid < num_glyphs; ++gid) {
+        std::uint32_t sid = 0;  // glyphs beyond the table map to .notdef
+        if (which == 0) {
+            sid = (gid <= 228) ? gid : 0;
+        } else if (which == 1) {
+            sid = (gid < 166) ? kExpert[gid] : 0;
+        } else {
+            sid = (gid < 87) ? kExpertSubset[gid] : 0;
+        }
+        out.push_back(sid);
+    }
+    return out;
+}
+
 // --------------------------------------------------------------------
 // FDSelect
 // --------------------------------------------------------------------
@@ -1679,13 +1718,8 @@ Cff Parse(std::span<const std::byte> input) {
     if (top.charset_offset == 0
         || top.charset_offset == 1
         || top.charset_offset == 2) {
-        // Predefined ISOAdobe / Expert / ExpertSubset
-        // charsets — not used by any v1 fixture; emit an
-        // explicit error so a future fixture that tries to
-        // ride the predefined charset path doesn't silently
-        // produce wrong output.
-        throw std::runtime_error(
-            "cff: predefined charset (0/1/2) not supported in v1");
+        charset_sids = PredefinedCharset(
+            static_cast<int>(top.charset_offset), num_glyphs);
     } else {
         charset_sids = ParseCharset(
             input,
