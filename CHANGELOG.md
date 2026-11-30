@@ -40,6 +40,8 @@ may change in any release.
   to render blank.
 - Embedded CFF fonts (`/FontFile3`) whose charset is one of the predefined ISOAdobe, Expert or
   ExpertSubset charsets; they used to fail to load.
+- OpenType font programs (`/FontFile3 /Subtype /OpenType`), with CFF or TrueType outlines. Their
+  text used to fall back to a Standard 14 substitute.
 
 ### Fixed
 

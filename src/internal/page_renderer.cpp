@@ -327,20 +327,49 @@ std::vector<std::byte> ExtractProgramBytes(
         return DecodeStream(pdf_bytes, *s);
     }
     if (const auto* s = pull("FontFile3")) {
-        if (kind_out) {
-            // Default to Cff; flip to None for OpenType wrappers
-            // (CFF-table extraction is a future foundation beat).
-            *kind_out = ResolvedFont::Kind::Cff;
-            if (const auto* sub = DictGet(s->header, "Subtype")) {
-                if (const auto* sn =
-                        std::get_if<std::string>(&sub->v)) {
-                    if (*sn == "OpenType") {
-                        *kind_out = ResolvedFont::Kind::None;
+        auto bytes = DecodeStream(pdf_bytes, *s);
+        ResolvedFont::Kind kind = ResolvedFont::Kind::Cff;
+        if (const auto* sub = DictGet(s->header, "Subtype")) {
+            if (const auto* sn = std::get_if<std::string>(&sub->v)) {
+                if (*sn == "OpenType") {
+                    // §9.9: an OpenType font program. With CFF outlines
+                    // ('OTTO') the glyphs come from its 'CFF ' table,
+                    // used like a bare /Type1C program; with TrueType
+                    // outlines the whole font is read as TrueType.
+                    kind = ResolvedFont::Kind::None;
+                    auto u32 = [&](std::size_t at) -> std::uint32_t {
+                        std::uint32_t v = 0;
+                        for (std::size_t i = 0; i < 4; ++i) {
+                            v = (v << 8) | std::to_integer<std::uint8_t>(bytes[at + i]);
+                        }
+                        return v;
+                    };
+                    if (bytes.size() >= 12) {
+                        const std::uint32_t version = u32(0);
+                        const std::size_t ntables =
+                            (std::to_integer<std::size_t>(bytes[4]) << 8) | std::to_integer<std::size_t>(bytes[5]);
+                        if (version == 0x4F54544Fu) {  // 'OTTO'
+                            for (std::size_t t = 0; t < ntables && 12 + 16 * (t + 1) <= bytes.size(); ++t) {
+                                const std::size_t rec = 12 + 16 * t;
+                                if (u32(rec) != 0x43464620u) continue;  // 'CFF '
+                                const std::size_t off = u32(rec + 8), len = u32(rec + 12);
+                                if (off <= bytes.size() && len <= bytes.size() - off) {
+                                    std::vector<std::byte> cff(bytes.begin() + static_cast<std::ptrdiff_t>(off),
+                                                               bytes.begin() + static_cast<std::ptrdiff_t>(off + len));
+                                    bytes = std::move(cff);
+                                    kind = ResolvedFont::Kind::Cff;
+                                }
+                                break;
+                            }
+                        } else if (version == 0x00010000u || version == 0x74727565u) {  // TrueType / 'true'
+                            kind = ResolvedFont::Kind::TrueType;
+                        }
                     }
                 }
             }
         }
-        return DecodeStream(pdf_bytes, *s);
+        if (kind_out) *kind_out = kind;
+        return bytes;
     }
     // /FontFile (raw Type 1 PostScript) — out of v1 scope.
     if (kind_out) *kind_out = ResolvedFont::Kind::None;
@@ -416,9 +445,8 @@ std::optional<std::string> NameValue(const Value* v) {
 }
 
 // Build a ResolvedFont from a single /Resources/Font entry.
-// Returns Kind::None if the font isn't supported by v1
-// (e.g. Type 3 fonts, /FontFile /Type1 PostScript programs,
-// or /FontFile3 /OpenType wrappers).
+// Returns Kind::None if the font isn't supported (e.g. Type 3
+// fonts or /FontFile /Type1 PostScript programs).
 ResolvedFont BuildResolvedFont(
         std::span<const std::byte> pdf_bytes,
         const Dump& dump,
