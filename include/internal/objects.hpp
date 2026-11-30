@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -90,6 +91,10 @@ struct IndirectObject {
     std::uint32_t id;
     std::uint16_t generation;
     Value value;
+    // Read from inside an /ObjStm container (§7.5.7). In an encrypted
+    // file such an object's strings are not encrypted on their own: the
+    // container stream is.
+    bool in_object_stream = false;
 };
 
 struct Dump {
@@ -97,6 +102,14 @@ struct Dump {
 };
 
 Dump Parse(std::span<const std::byte> input);
+
+// Parse an encrypted file: `decrypt_stream(id, generation, body)` returns
+// the plaintext of an /ObjStm container's body before it is decoded, so
+// the objects inside can be read. Other objects come back as stored.
+using StreamDecryptor = std::function<std::vector<std::byte>(
+    std::uint32_t id, std::uint16_t generation, std::span<const std::byte> body)>;
+Dump Parse(std::span<const std::byte> input, const StreamDecryptor& decrypt_stream);
+
 std::string ToCanonical(const Dump& dump);
 
 }

@@ -56,6 +56,10 @@ may change in any release.
 - Non-embedded `Symbol` and `ZapfDingbats` text renders: bundled DejaVu Sans subsets with the
   Adobe AFM widths stand in for them, and character codes go through each font's built-in
   encoding (or `/Differences`). Previously this text came out as Latin letters in a text font.
+- `Document::Decrypt` really decrypts: every string and stream (RC4, AES-128, AES-256, including
+  object streams) is decrypted with the key recovered at open and the document is rebuilt as one
+  plaintext revision, so `Save` writes an unencrypted file. It used to only clear the
+  `IsEncrypted` flag.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 
@@ -77,6 +81,11 @@ may change in any release.
   page's `/CropBox` (inherited from `/Pages`, clipped to the media box) instead of always
   returning the media box, and `PdfFileInfo::GetPageXOffset`/`GetPageYOffset` report the real
   offsets.
+- Encrypted files whose objects sit in object streams open: the page tree is read from a
+  decrypted copy, and the file identifier is found in a cross-reference stream's dictionary
+  (AES-128 and RC4 keys depend on it).
+- An object stream that cannot be decoded no longer makes the whole file unreadable; only its
+  objects are missing.
 - Several `TextFragment::Text` edits of the same literal in one stream no longer hit the wrong
   occurrence.
 - Images with a soft mask (`/SMask`) are composited with straight alpha. Their partly transparent

@@ -786,7 +786,29 @@ std::vector<std::byte> ExtractFileIdFromTrailer(
             }
         }
     }
-    if (trailer_off == std::string::npos) return {};
+    if (trailer_off == std::string::npos) {
+        // No `trailer` keyword: a cross-reference stream (§7.5.8) whose
+        // dictionary, at the `startxref` offset, carries /ID.
+        static constexpr char kStart[] = "startxref";
+        static constexpr std::size_t kStartLen = 9;
+        for (std::size_t i = bytes.size() >= kStartLen ? bytes.size() - kStartLen + 1 : 0; i > 0;) {
+            --i;
+            if (std::memcmp(bytes.data() + i, kStart, kStartLen) != 0) continue;
+            std::size_t p = i + kStartLen;
+            while (p < bytes.size() && is_ws(bytes[p])) ++p;
+            std::size_t off = 0;
+            bool digits = false;
+            while (p < bytes.size() && static_cast<unsigned char>(bytes[p]) >= '0' &&
+                   static_cast<unsigned char>(bytes[p]) <= '9') {
+                off = off * 10 + (static_cast<unsigned char>(bytes[p]) - '0');
+                digits = true;
+                ++p;
+            }
+            if (digits && off < bytes.size()) trailer_off = off;
+            break;
+        }
+        if (trailer_off == std::string::npos) return {};
+    }
 
     // Scan for `/ID` inside the trailer dict.
     std::size_t pos = trailer_off;
@@ -949,7 +971,7 @@ void Document::AuthenticateOnOpen(const std::string& password) {
         }
 
         auto enc = BuildEncryptDict(*enc_dict);
-        const auto file_id = ExtractFileIdFromTrailer(trailer_view);
+        const auto file_id = ExtractFileIdFromTrailer(view);
         const auto pwd = StringToBytes(password);
 
         const auto auth = foundation::encrypt_parser::Authenticate(
@@ -994,8 +1016,139 @@ Document::Document(const std::string& filename,
     info_id_ = foundation::trailer::Parse(LastTrailerSlice(view)).info_id;
     AuthenticateOnOpen(password);
 
-    tree_ = std::make_unique<foundation::pages_tree::Tree>(
-        foundation::pages_tree::Parse(view));
+    try {
+        tree_ = std::make_unique<foundation::pages_tree::Tree>(
+            foundation::pages_tree::Parse(view));
+    } catch (const std::exception&) {
+        // Encrypted object streams can only be read decrypted: take the
+        // page tree (object ids and geometry) from a decrypted copy.
+        if (!is_encrypted_) throw;
+        const auto plain = DecryptedBytes();
+        tree_ = std::make_unique<foundation::pages_tree::Tree>(foundation::pages_tree::Parse(
+            std::span<const std::byte>(plain.data(), plain.size())));
+    }
+}
+
+namespace {
+
+const foundation::objects::Value* DictGet(const foundation::objects::Dict& d, std::string_view key);
+std::vector<std::byte> WriteCompact(const foundation::objects::Dump& dump,
+                                    const foundation::trailer::Trailer& tb);
+
+// The crypt method of a standard security handler for strings or streams
+// (§7.6.5): RC4 below /V 4, the named crypt filter's /CFM at /V 4, AES-256
+// at /V 5. nullopt = /Identity (stored in the clear).
+std::optional<foundation::crypt_filter::Method> CryptMethod(
+        const foundation::objects::Dict& enc, const foundation::objects::Dump& dump, const char* filter_key) {
+    using M = foundation::crypt_filter::Method;
+    std::int64_t v = 0;
+    if (const auto* vv = DictGet(enc, "V"))
+        if (const auto* n = std::get_if<std::int64_t>(&vv->v)) v = *n;
+    if (v < 4) return M::V2;
+    std::string filter = "Identity";
+    if (const auto* fv = DictGet(enc, filter_key))
+        if (const auto* n = std::get_if<std::string>(&fv->v)) filter = *n;
+    if (filter == "Identity") return std::nullopt;
+    auto as_dict = [&](const foundation::objects::Value* val) -> const foundation::objects::Dict* {
+        if (val == nullptr) return nullptr;
+        if (const auto* d = std::get_if<foundation::objects::Dict>(&val->v)) return d;
+        if (const auto* r = std::get_if<foundation::objects::Ref>(&val->v))
+            for (const auto& o : dump.objects)
+                if (o.id == r->id) return std::get_if<foundation::objects::Dict>(&o.value.v);
+        return nullptr;
+    };
+    std::string cfm;
+    if (const auto* cf = as_dict(DictGet(enc, "CF")))
+        if (const auto* f = as_dict(DictGet(*cf, filter.c_str())))
+            if (const auto* m = DictGet(*f, "CFM"))
+                if (const auto* n = std::get_if<std::string>(&m->v)) cfm = *n;
+    if (cfm == "None") return std::nullopt;
+    if (cfm == "V2") return M::V2;
+    if (cfm == "AESV2") return M::AESV2;
+    if (cfm == "AESV3") return M::AESV3;
+    return v >= 5 ? M::AESV3 : M::AESV2;
+}
+
+bool HasName(const foundation::objects::Dict& d, const char* key, const char* name) {
+    const auto* v = DictGet(d, key);
+    const auto* n = v ? std::get_if<std::string>(&v->v) : nullptr;
+    return n != nullptr && *n == name;
+}
+
+// Decrypt every string under `v` (not the /Contents of a signature
+// dictionary, which is stored in the clear, §7.6.2).
+void DecryptStrings(foundation::objects::Value& v, std::uint32_t id, std::uint16_t gen,
+                    foundation::crypt_filter::Method method, std::span<const std::byte> key) {
+    if (auto* s = std::get_if<foundation::objects::String>(&v.v)) {
+        try {
+            s->bytes = foundation::crypt_filter::Decrypt(method, key, id, gen, s->bytes);
+        } catch (const std::exception&) {
+        }
+        return;
+    }
+    if (auto* a = std::get_if<foundation::objects::Array>(&v.v)) {
+        for (auto& it : a->items) DecryptStrings(it, id, gen, method, key);
+        return;
+    }
+    foundation::objects::Dict* d = std::get_if<foundation::objects::Dict>(&v.v);
+    if (auto* st = std::get_if<foundation::objects::Stream>(&v.v)) d = &st->header;
+    if (d == nullptr) return;
+    const bool sig = HasName(*d, "Type", "Sig") || HasName(*d, "Type", "DocTimeStamp");
+    for (auto& [k, sub] : d->entries) {
+        if (sig && k == "Contents") continue;
+        DecryptStrings(sub, id, gen, method, key);
+    }
+}
+
+}  // namespace
+
+std::vector<std::byte> Document::DecryptedBytes() const {
+    using foundation::objects::Dict;
+    const auto view = std::span<const std::byte>(bytes_.data(), bytes_.size());
+    foundation::trailer::Trailer tb = foundation::trailer::Parse(LastTrailerSlice(view));
+    if (tb.encrypt_id == 0 || file_key_.empty()) return bytes_;
+    const std::span<const std::byte> key(file_key_.data(), file_key_.size());
+
+    // The /Encrypt dictionary, read without decryption.
+    const auto raw = foundation::objects::Parse(view, {});
+    const Dict* enc = FindEncryptDict(raw, tb.encrypt_id);
+    if (enc == nullptr) throw std::runtime_error("Aspose::Pdf::Document::Decrypt: /Encrypt not found");
+    const auto str_method = CryptMethod(*enc, raw, "StrF");
+    const auto stm_method = CryptMethod(*enc, raw, "StmF");
+    bool encrypt_metadata = true;
+    if (const auto* em = DictGet(*enc, "EncryptMetadata"))
+        if (const auto* b = std::get_if<bool>(&em->v)) encrypt_metadata = *b;
+
+    auto decrypt_body = [&](std::uint32_t id, std::uint16_t gen, std::span<const std::byte> body) {
+        if (!stm_method) return std::vector<std::byte>(body.begin(), body.end());
+        return foundation::crypt_filter::Decrypt(*stm_method, key, id, gen, body);
+    };
+    foundation::objects::Dump dump = foundation::objects::Parse(view, decrypt_body);
+
+    // Stream bodies get new storage; spans in the dump point at it.
+    std::vector<std::vector<std::byte>> owned;
+    owned.reserve(dump.objects.size());
+    for (auto& obj : dump.objects) {
+        if (obj.id == tb.encrypt_id) continue;
+        if (auto* st = std::get_if<foundation::objects::Stream>(&obj.value.v)) {
+            const bool xref = HasName(st->header, "Type", "XRef");
+            const bool clear_metadata = !encrypt_metadata && HasName(st->header, "Type", "Metadata");
+            if (!xref && !clear_metadata && stm_method) {
+                try {
+                    owned.push_back(foundation::crypt_filter::Decrypt(*stm_method, key, obj.id,
+                                                                      obj.generation, st->body));
+                    st->body = std::span<const std::byte>(owned.back().data(), owned.back().size());
+                } catch (const std::exception&) {
+                }
+            }
+        }
+        if (str_method && !obj.in_object_stream)
+            DecryptStrings(obj.value, obj.id, obj.generation, *str_method, key);
+    }
+    tb.encrypt_id = 0;
+    auto out = WriteCompact(dump, tb);
+    if (out.empty()) throw std::runtime_error("Aspose::Pdf::Document::Decrypt: no reachable objects");
+    return out;
 }
 
 bool Document::IsEncrypted() const noexcept {
@@ -1003,13 +1156,13 @@ bool Document::IsEncrypted() const noexcept {
 }
 
 void Document::Decrypt() {
-    // v1: flag-only flip — the in-memory bytes_ and the /Encrypt
-    // dictionary in the trailer are NOT rewritten here (full
-    // decrypt-then-save-as-plaintext lands alongside the write-
-    // path crypto integration in Document::Encrypt). The
-    // recovered file_key_ is preserved so consumers that wire
-    // through the key in future beats can still see plaintext.
+    if (!is_encrypted_) return;
+    bytes_ = DecryptedBytes();
     is_encrypted_ = false;
+    file_key_.clear();
+    auto view = std::span<const std::byte>(bytes_.data(), bytes_.size());
+    info_id_ = foundation::trailer::Parse(LastTrailerSlice(view)).info_id;
+    tree_ = std::make_unique<foundation::pages_tree::Tree>(foundation::pages_tree::Parse(view));
 }
 
 namespace {
@@ -1335,6 +1488,15 @@ std::string SerializeInline(const foundation::objects::Value& v) {
 
 }  // namespace
 
+namespace {
+
+// Serialise the objects of `dump` reachable from `tb`'s /Root and /Info as a
+// fresh single-section PDF (no /Encrypt). Empty when nothing is reachable.
+std::vector<std::byte> WriteCompact(const foundation::objects::Dump& dump,
+                                    const foundation::trailer::Trailer& tb);
+
+}  // namespace
+
 std::vector<std::byte> Document::CompactDocument(
         const std::vector<std::byte>& working) const {
     auto span = std::span<const std::byte>(working.data(), working.size());
@@ -1350,7 +1512,14 @@ std::vector<std::byte> Document::CompactDocument(
     // Compaction rewrites the trailer; a single-section trailer can't carry the
     // /Encrypt + /ID needed by an encrypted document, so skip those.
     if (tb.encrypt_id != 0 || encrypt_requested_) return working;
+    auto out = WriteCompact(dump, tb);
+    return out.empty() ? working : out;
+}
 
+namespace {
+
+std::vector<std::byte> WriteCompact(const foundation::objects::Dump& dump,
+                                    const foundation::trailer::Trailer& tb) {
     // Latest object per id (later occurrences override earlier — incremental
     // semantics).
     std::map<std::uint32_t, const foundation::objects::IndirectObject*> by_id;
@@ -1365,7 +1534,6 @@ std::vector<std::byte> Document::CompactDocument(
     };
     visit(tb.root_id);
     if (tb.info_id != 0) visit(tb.info_id);
-    if (tb.encrypt_id != 0) visit(tb.encrypt_id);
     while (!stack.empty()) {
         const std::uint32_t id = stack.back();
         stack.pop_back();
@@ -1373,7 +1541,7 @@ std::vector<std::byte> Document::CompactDocument(
         CollectObjectRefs(by_id[id]->value, refs);
         for (std::uint32_t r : refs) visit(r);
     }
-    if (reachable.empty()) return working;
+    if (reachable.empty()) return {};
 
     // Serialise a fresh single-section PDF.
     std::string out = "%PDF-1.7\n%\xE2\xE3\xCF\xD3\n";
@@ -1444,6 +1612,8 @@ std::vector<std::byte> Document::CompactDocument(
         result[i] = static_cast<std::byte>(static_cast<unsigned char>(out[i]));
     return result;
 }
+
+}  // namespace
 
 void Document::Encrypt(const std::string& userPassword,
                        const std::string& ownerPassword,

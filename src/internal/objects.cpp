@@ -719,7 +719,8 @@ std::vector<std::byte> DecodeObjStmBody(std::span<const std::byte> body,
 // released. Extracted objects are appended to `dump` with generation 0
 // (skipping any id already present from the verbatim type-1 pass).
 void ExtractObjStmObjects(Dump& dump,
-                          const std::vector<xref::Entry>& compressed) {
+                          const std::vector<xref::Entry>& compressed,
+                          const StreamDecryptor* decrypt_stream) {
     std::vector<std::uint32_t> stream_ids;
     for (const auto& e : compressed) {
         auto sid = static_cast<std::uint32_t>(e.offset_or_stream_id);
@@ -766,8 +767,20 @@ void ExtractObjStmObjects(Dump& dump,
             throw std::runtime_error("object stream missing /N or /First");
         }
 
-        std::vector<std::byte> decoded =
-            DecodeObjStmBody(stm->body, filter_val, parms_val);
+        std::vector<std::byte> plain;
+        std::span<const std::byte> body = stm->body;
+        std::vector<std::byte> decoded;
+        try {
+            if (decrypt_stream != nullptr && *decrypt_stream) {
+                plain = (*decrypt_stream)(container->id, container->generation, body);
+                body = plain;
+            }
+            decoded = DecodeObjStmBody(body, filter_val, parms_val);
+        } catch (const std::exception&) {
+            // Undecodable (e.g. still encrypted): its objects stay
+            // missing, like any other unreadable object.
+            continue;
+        }
         std::span<const std::byte> dspan(decoded);
 
         // Header: N pairs of (object-number, offset-relative-to-/First).
@@ -806,7 +819,7 @@ void ExtractObjStmObjects(Dump& dump,
             Lexer olex(dspan.subspan(abs_off));
             ParserState ostate{olex, dspan, abs_off, {}};
             Value v = ParseValue(ostate);
-            dump.objects.push_back(IndirectObject{objnum, 0, std::move(v)});
+            dump.objects.push_back(IndirectObject{objnum, 0, std::move(v), true});
         }
     }
 }
@@ -814,6 +827,10 @@ void ExtractObjStmObjects(Dump& dump,
 } // namespace
 
 Dump Parse(std::span<const std::byte> input) {
+    return Parse(input, StreamDecryptor{});
+}
+
+Dump Parse(std::span<const std::byte> input, const StreamDecryptor& decrypt_stream) {
     if (input.empty()) {
         throw std::runtime_error("empty input");
     }
@@ -867,7 +884,7 @@ Dump Parse(std::span<const std::byte> input) {
     // containers themselves are type-1 objects parsed above, so this
     // runs after the verbatim pass.
     if (!compressed_entries.empty()) {
-        ExtractObjStmObjects(dump, compressed_entries);
+        ExtractObjStmObjects(dump, compressed_entries, &decrypt_stream);
         // Keep the dump sorted by (id, generation) — the verbatim pass
         // emitted in sorted order, but extracted objects are appended.
         std::sort(dump.objects.begin(), dump.objects.end(),

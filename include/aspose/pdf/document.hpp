@@ -301,22 +301,12 @@ public:
                  CryptoAlgorithm cryptoAlgorithm,
                  bool usePdf20);
 
-    // Mark the document as decrypted so future surface queries
-    // (`IsEncrypted` and downstream consumers) treat it as
-    // plaintext. The recovered file-encryption key is preserved so
-    // streams and strings can still be decrypted on-demand by
-    // content consumers (TextAbsorber, rendering devices, etc.)
-    // when they wire through the key in a future beat.
-    //
-    // v1 limitation: this method does NOT rewrite `bytes_` to remove
-    // the /Encrypt dictionary from the trailer or to convert
-    // object streams + strings to plaintext. The next Save() will
-    // therefore write back the source bytes unchanged (still
-    // encrypted). Full "decrypt-then-save-as-plaintext" landings
-    // are deferred to a follow-on beat alongside the write-path
-    // crypto integration in Document::Encrypt.
-    //
-    // A Document loaded without /Encrypt is a no-op call.
+    // Remove the encryption: every string and stream is decrypted with the
+    // key recovered when the file was opened (RC4, AES-128 or AES-256, by
+    // the file's crypt filters; object streams included), and the document
+    // is rebuilt in memory as a single plaintext revision without /Encrypt.
+    // Save then writes an unencrypted file. A Document loaded without
+    // /Encrypt is a no-op call.
     void Decrypt();
 
     Document(const Document&) = delete;
@@ -938,6 +928,8 @@ private:
     // Authenticate `password` against the file's /Encrypt (no-op when not
     // encrypted); throws std::runtime_error on a wrong password.
     void AuthenticateOnOpen(const std::string& password);
+    // The source bytes decrypted into one plaintext revision (Decrypt).
+    std::vector<std::byte> DecryptedBytes() const;
     bool opened_as_owner_ = false;
     bool has_user_password_ = false;
     std::vector<std::byte> file_key_;

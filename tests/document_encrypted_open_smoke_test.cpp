@@ -9,10 +9,14 @@
 // =============================================================================
 
 #include <aspose/pdf/document.hpp>
+#include <aspose/pdf/page_collection.hpp>
+#include <aspose/pdf/text_absorber.hpp>
 
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -121,4 +125,52 @@ TEST(DocumentEncryptedOpen, DecryptOnUnencryptedIsNoop) {
     ASSERT_FALSE(doc.IsEncrypted());
     doc.Decrypt();
     EXPECT_FALSE(doc.IsEncrypted());
+}
+
+namespace {
+
+std::string EncryptedFixture(const std::string& name) {
+    return (std::filesystem::path(__FILE__).parent_path() / "fixtures" / "encrypted" / name).string();
+}
+
+std::string PageOneText(Aspose::Pdf::Document& doc) {
+    Aspose::Pdf::Text::TextAbsorber abs;
+    abs.Visit(doc.Pages()[1]);
+    return abs.Text();
+}
+
+}  // namespace
+
+// Decrypt rewrites the document as plaintext: RC4, AES-128 and AES-256
+// (qpdf-made, tests/fixtures/encrypted/generate.sh), with and without
+// object streams. The saved file opens without a password.
+TEST(DocumentEncryptedOpen, DecryptWritesPlaintext) {
+    struct Case { const char* file; const char* password; };
+    for (const auto& c : {Case{"user_owner_rc4.pdf", "user"}, Case{"user_owner_aes256.pdf", "owner"},
+                          Case{"blank_user_aes128.pdf", ""}, Case{"objstm_aes256.pdf", "user"},
+                          Case{"objstm_aes128.pdf", "user"}}) {
+        SCOPED_TRACE(c.file);
+        const std::string out =
+            (std::filesystem::temp_directory_path() / (std::string("decrypted_") + c.file)).string();
+        try {
+            Aspose::Pdf::Document doc(EncryptedFixture(c.file), c.password);
+            ASSERT_TRUE(doc.IsEncrypted()) << c.file;
+            doc.Decrypt();
+            EXPECT_FALSE(doc.IsEncrypted()) << c.file;
+            EXPECT_NE(PageOneText(doc).find("Hello World"), std::string::npos) << c.file;
+            doc.Save(out);
+        } catch (const std::exception& e) {
+            ADD_FAILURE() << c.file << ": " << e.what();
+            continue;
+        }
+        std::ifstream in(out, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)), {});
+        in.close();
+        EXPECT_EQ(bytes.find("/Encrypt"), std::string::npos) << c.file;
+        Aspose::Pdf::Document plain(out);
+        EXPECT_FALSE(plain.IsEncrypted()) << c.file;
+        EXPECT_EQ(plain.Pages().Count(), 1) << c.file;
+        EXPECT_NE(PageOneText(plain).find("Hello World"), std::string::npos) << c.file;
+        std::filesystem::remove(out);
+    }
 }
