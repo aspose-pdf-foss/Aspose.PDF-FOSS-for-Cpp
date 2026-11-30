@@ -33,10 +33,9 @@ import os
 import sys
 
 # Standard14 PostScript font name -> bundled Liberation TTF
-# filename (in this directory). Symbol + ZapfDingbats have no
-# bundled substitute (Liberation doesn't cover them and there's
-# no permissively-licensed metric-equivalent); their bundle
-# entries are absent and Resolve() falls through to empty bytes.
+# filename (in this directory). Symbol and ZapfDingbats map to
+# subsets of DejaVu Sans carrying the Adobe AFM advance widths, built
+# by ../symbol_fonts/generate.py (license: LICENSE-DejaVu.txt).
 STANDARD14_TO_LIBERATION = {
     "Helvetica":              "LiberationSans-Regular.ttf",
     "Helvetica-Bold":         "LiberationSans-Bold.ttf",
@@ -50,6 +49,8 @@ STANDARD14_TO_LIBERATION = {
     "Courier-Bold":           "LiberationMono-Bold.ttf",
     "Courier-Oblique":        "LiberationMono-Italic.ttf",
     "Courier-BoldOblique":    "LiberationMono-BoldItalic.ttf",
+    "Symbol":                 "DejaVuSans-SymbolSubset.ttf",
+    "ZapfDingbats":           "DejaVuSans-DingbatsSubset.ttf",
 }
 
 

@@ -14,10 +14,10 @@
 //      a per-name candidate list (e.g. `/Helvetica` matches
 //      `LiberationSans-Regular.ttf`, `Arial.ttf`, `Helvetica.ttf`,
 //      `DejaVuSans.ttf`).
-//   2. Fall back to the bundled Liberation TTF compiled into the
-//      static lib (Liberation 2.1.5, OFL 1.1).
-//   3. Empty bytes if the name isn't a known Standard14 name or
-//      has no bundle (Symbol, ZapfDingbats — see anchor doc).
+//   2. Fall back to the bundled TTF compiled into the static lib:
+//      Liberation 2.1.5 (OFL 1.1) for the text families, DejaVu Sans
+//      subsets with Adobe AFM widths for Symbol and ZapfDingbats.
+//   3. Empty bytes if the name isn't a known Standard14 name.
 //
 // See the project spec for the full
 // anchor.

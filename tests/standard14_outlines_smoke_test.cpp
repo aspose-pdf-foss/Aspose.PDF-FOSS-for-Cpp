@@ -61,11 +61,18 @@ TEST(Standard14OutlinesSmoke, AllTwelveBundleEntriesPresent) {
     }
 }
 
-TEST(Standard14OutlinesSmoke, BundledSymbol_NotProvided) {
-    // Symbol + ZapfDingbats are deferred — the bundle has no
-    // entry. Bundled() returns empty span.
-    EXPECT_TRUE(foundation::standard14_outlines::Bundled("Symbol").empty());
-    EXPECT_TRUE(foundation::standard14_outlines::Bundled("ZapfDingbats").empty());
+TEST(Standard14OutlinesSmoke, BundledSymbolAndDingbats) {
+    // Symbol + ZapfDingbats are DejaVu Sans subsets.
+    for (const char* name : {"Symbol", "ZapfDingbats"}) {
+        const auto data = foundation::standard14_outlines::Bundled(name);
+        ASSERT_GT(data.size(), 4u) << name;
+        EXPECT_EQ(data[0], 0x00) << name;
+        EXPECT_EQ(data[1], 0x01) << name;
+    }
+    EXPECT_EQ(foundation::standard14_outlines::Canonicalize("Symbol", false), "Symbol");
+    EXPECT_EQ(foundation::standard14_outlines::Canonicalize("ABCDEF+SymbolMT", false), "Symbol");
+    EXPECT_EQ(foundation::standard14_outlines::Canonicalize("ZapfDingbats", false), "ZapfDingbats");
+    EXPECT_EQ(foundation::standard14_outlines::Canonicalize("ITCZapfDingbats", false), "ZapfDingbats");
 }
 
 TEST(Standard14OutlinesSmoke, UnknownName_ReturnsEmpty) {

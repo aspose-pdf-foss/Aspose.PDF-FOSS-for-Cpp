@@ -53,6 +53,9 @@ may change in any release.
 - Blend modes (`/BM` in an ExtGState): all sixteen separable and non-separable modes apply to
   path fills and strokes. Highlight annotations, whose appearance multiplies over the page, no
   longer hide the text under them.
+- Non-embedded `Symbol` and `ZapfDingbats` text renders: bundled DejaVu Sans subsets with the
+  Adobe AFM widths stand in for them, and character codes go through each font's built-in
+  encoding (or `/Differences`). Previously this text came out as Latin letters in a text font.
 
 ### Fixed
 

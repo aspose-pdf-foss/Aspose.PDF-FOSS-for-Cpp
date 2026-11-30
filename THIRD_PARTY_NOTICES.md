@@ -24,6 +24,19 @@ their styles).
 The full OFL 1.1 license text is distributed with the font sources under
 `src/internal/standard14_outlines.fonts/`.
 
+### DejaVu Fonts (Bitstream Vera license; DejaVu changes public domain)
+
+Subsets of DejaVu Sans stand in for the non-embedded `Symbol` and
+`ZapfDingbats` fonts (Greek, mathematical symbols and dingbats). The
+subsets keep only those characters and carry the Adobe AFM advance widths;
+`src/internal/symbol_fonts/generate.py` builds them.
+
+- Upstream: https://dejavu-fonts.github.io/
+- License: Bitstream Vera Fonts license, with DejaVu changes in the public
+  domain — full text in `src/internal/standard14_outlines.fonts/LICENSE-DejaVu.txt`.
+- Copyright: © 2003 Bitstream, Inc. ("Bitstream Vera" is a trademark of
+  Bitstream, Inc.); DejaVu changes by the DejaVu authors.
+
 ## Fetched at build time (tests only)
 
 ### GoogleTest (BSD 3-Clause)

@@ -229,6 +229,12 @@ std::string Canonicalize(std::string_view base_font_name,
         return low.find(k) != std::string::npos;
     };
 
+    // The two symbolic Standard 14 fonts (and their common aliases).
+    if (low == "symbol" || low.rfind("symbol,", 0) == 0 || low == "symbolmt" || low == "standardsymbolsps") {
+        return "Symbol";
+    }
+    if (has("dingbats")) return "ZapfDingbats";
+
     const bool bold = has("bold") || has("black") || has("heavy")
                       || has("semibold");
     const bool ital = has("italic") || has("oblique");

@@ -320,7 +320,25 @@ struct ResolvedFont {
     // /Differences override slots; empty entries mean "no
     // override at this byte". Indexed 0..255.
     std::array<std::string, 256> diff{};
+    // Non-embedded Symbol / ZapfDingbats drawn with the bundled
+    // substitute: codes go through the font's built-in encoding.
+    enum class Builtin { None, Symbol, Dingbats } builtin = Builtin::None;
 };
+
+// Built-in encodings of Symbol and ZapfDingbats (code -> glyph name)
+// with the Unicode value the bundled substitute keys each glyph by.
+struct SymbolGlyph {
+    std::uint8_t code;
+    std::uint32_t unicode;
+    const char* name;
+};
+#include "symbol_encodings_data.inc"
+
+std::span<const SymbolGlyph> BuiltinGlyphs(ResolvedFont::Builtin b) {
+    if (b == ResolvedFont::Builtin::Symbol) return kSymbolGlyphs;
+    if (b == ResolvedFont::Builtin::Dingbats) return kDingbatsGlyphs;
+    return {};
+}
 
 // Decode a font-program /FontFile / /FontFile2 / /FontFile3
 // stream body via /Filter /FlateDecode. Returns the empty
@@ -567,6 +585,8 @@ ResolvedFont BuildResolvedFont(
             bytes = foundation::standard14_outlines::Resolve(canonical);
             if (!bytes.empty()) {
                 kind = ResolvedFont::Kind::TrueType;
+                if (canonical == "Symbol") rf.builtin = ResolvedFont::Builtin::Symbol;
+                if (canonical == "ZapfDingbats") rf.builtin = ResolvedFont::Builtin::Dingbats;
             }
         }
         if (kind == ResolvedFont::Kind::None || bytes.empty()) {
@@ -690,6 +710,30 @@ std::optional<GlyphLookup> ResolveByteToGlyph(
         auto gid = CffGidByName(rf.cff, name);
         if (!gid) return std::nullopt;
         return GlyphLookup{*gid, rf.cff.glyphs[*gid].advance};
+    }
+    if (rf.kind == ResolvedFont::Kind::TrueType && rf.builtin != ResolvedFont::Builtin::None) {
+        // Symbol / ZapfDingbats substitute: /Differences name or the
+        // built-in encoding's name, then that glyph's Unicode value.
+        const auto table = BuiltinGlyphs(rf.builtin);
+        std::uint32_t cp = 0;
+        if (!rf.diff[b].empty()) {
+            for (const auto& g : table) {
+                if (rf.diff[b] == g.name) { cp = g.unicode; break; }
+            }
+            if (cp == 0) {
+                const auto cps = foundation::agl::Lookup(rf.diff[b]);
+                if (!cps.empty()) cp = cps[0];
+            }
+        } else {
+            for (const auto& g : table) {
+                if (g.code == b) { cp = g.unicode; break; }
+            }
+        }
+        const auto gid = cp ? TtGidByCodepoint(rf.tt, cp) : std::nullopt;
+        if (!gid) return std::nullopt;
+        const std::int32_t adv =
+            *gid < rf.tt.glyph_widths.size() ? static_cast<std::int32_t>(rf.tt.glyph_widths[*gid]) : 0;
+        return GlyphLookup{*gid, adv};
     }
     if (rf.kind == ResolvedFont::Kind::TrueType) {
         const auto name = ByteToGlyphName(rf, b);

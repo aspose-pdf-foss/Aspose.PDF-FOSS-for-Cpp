@@ -281,7 +281,7 @@ add_custom_command(
           "${STANDARD14_OUTLINES_INC}"
   DEPENDS "${STANDARD14_OUTLINES_GENERATOR}"
           ${STANDARD14_OUTLINES_TTFS}
-  COMMENT "Generating standard14_outlines_bundle.inc from Liberation TTFs"
+  COMMENT "Generating standard14_outlines_bundle.inc from the bundled TTFs"
   VERBATIM
 )
 add_custom_target(standard14_outlines_inc
@@ -442,5 +442,6 @@ install(FILES
   THIRD_PARTY_NOTICES.md
   src/internal/standard14_outlines.fonts/OFL.txt
   src/internal/standard14_outlines.fonts/AUTHORS
+  src/internal/standard14_outlines.fonts/LICENSE-DejaVu.txt
   DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/aspose_pdf_foss
 )
