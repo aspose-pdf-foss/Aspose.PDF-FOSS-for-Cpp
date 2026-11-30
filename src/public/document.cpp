@@ -3294,9 +3294,8 @@ Aspose::Pdf::Rectangle Document::GetPageRectInternal(
         return Aspose::Pdf::Rectangle(b[0], b[1], b[2], b[3], false);
     }
     if (tree_ && leaf_index < tree_->leaves.size()) {
-        const auto& leaf = tree_->leaves[leaf_index];
-        return Aspose::Pdf::Rectangle(0.0, 0.0, leaf.width, leaf.height,
-                                      false);
+        const auto& m = tree_->leaves[leaf_index].media_box;
+        return Aspose::Pdf::Rectangle(m[0], m[1], m[2], m[3], false);
     }
     return Aspose::Pdf::Rectangle(0.0, 0.0, 0.0, 0.0, false);
 }
@@ -3308,7 +3307,13 @@ Aspose::Pdf::Rectangle Document::GetPageCropBoxInternal(
         const auto& b = it->second;
         return Aspose::Pdf::Rectangle(b[0], b[1], b[2], b[3], false);
     }
-    // CropBox defaults to MediaBox when not explicitly set.
+    // The page's (possibly inherited) /CropBox, clipped to the media box;
+    // the MediaBox when there is none (§14.11.2).
+    if (pending_mediabox_.count(leaf_index) == 0 && tree_ && leaf_index < tree_->leaves.size() &&
+        tree_->leaves[leaf_index].has_crop_box) {
+        const auto& c = tree_->leaves[leaf_index].crop_box;
+        return Aspose::Pdf::Rectangle(c[0], c[1], c[2], c[3], false);
+    }
     return GetPageRectInternal(leaf_index);
 }
 

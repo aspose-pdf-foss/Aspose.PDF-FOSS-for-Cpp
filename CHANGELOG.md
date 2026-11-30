@@ -72,6 +72,11 @@ may change in any release.
   form's `/Matrix` and `/Resources`), at its page position; fragment positions and sizes also
   follow `cm`. Editing such a fragment rewrites the literal in the form's stream. Redaction and
   marked-text extraction use the same scan.
+- Page boxes of loaded files keep their origin: `Page::MediaBox`/`Rect` return the file's
+  `/MediaBox` corners (normalised) instead of `0 0 width height`, `Page::CropBox` reads the
+  page's `/CropBox` (inherited from `/Pages`, clipped to the media box) instead of always
+  returning the media box, and `PdfFileInfo::GetPageXOffset`/`GetPageYOffset` report the real
+  offsets.
 - Several `TextFragment::Text` edits of the same literal in one stream no longer hit the wrong
   occurrence.
 - Images with a soft mask (`/SMask`) are composited with straight alpha. Their partly transparent

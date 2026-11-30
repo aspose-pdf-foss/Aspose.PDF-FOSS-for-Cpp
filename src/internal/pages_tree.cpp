@@ -1,5 +1,6 @@
 #include "pages_tree.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -49,11 +50,15 @@ void ResolvePagesNode(const Value& node_value,
                       std::uint64_t& next_pagenum,
                       std::vector<foundation::pages_tree::LeafPage>& leaves,
                       double inherited_media[4],
+                      const double* inherited_crop,
                       std::int32_t inherited_rotation,
                       const ObjIndex& index,
                       std::map<std::pair<std::uint32_t, std::uint16_t>, bool>& visited);
 
 void ParseMediaBox(const Value& media_box_value, double out[4]);
+// The node's own /CropBox into `out`; false when absent or malformed
+// (a bad /CropBox is ignored rather than failing the page tree).
+bool ReadCropBox(const Dict& node, const ObjIndex& index, double out[4]);
 
 std::int32_t NormalizeRotation(std::int64_t raw_rotation);
 
@@ -176,7 +181,7 @@ Tree Parse(std::span<const std::byte> input) {
 
     std::map<std::pair<std::uint32_t, std::uint16_t>, bool> visited;
     ResolvePagesNode(pages_root_obj->value, pages_ref->id, next_pagenum, leaves,
-                     inherited_media, inherited_rotation, index, visited);
+                     inherited_media, nullptr, inherited_rotation, index, visited);
 
     return result;
 }
@@ -231,6 +236,7 @@ void ResolvePagesNode(const Value& node_value,
                       std::uint64_t& next_pagenum,
                       std::vector<foundation::pages_tree::LeafPage>& leaves,
                       double inherited_media[4],
+                      const double* inherited_crop,
                       std::int32_t inherited_rotation,
                       const ObjIndex& index,
                       std::map<std::pair<std::uint32_t, std::uint16_t>, bool>& visited) {
@@ -316,6 +322,10 @@ void ResolvePagesNode(const Value& node_value,
             }
         }
 
+        double local_crop[4];
+        const double* crop_ptr = inherited_crop;
+        if (ReadCropBox(*node_dict, index, local_crop)) crop_ptr = local_crop;
+
         // Check for /Rotate override
         const Value* rotate_value = nullptr;
         for (const auto& entry : node_dict->entries) {
@@ -364,7 +374,7 @@ void ResolvePagesNode(const Value& node_value,
 
             // Recurse
             ResolvePagesNode(kid_obj->value, key.first, next_pagenum, leaves,
-                             local_media, local_rotation, index, visited);
+                             local_media, crop_ptr, local_rotation, index, visited);
 
             // Unmark visited
             visited.erase(key);
@@ -437,6 +447,21 @@ void ResolvePagesNode(const Value& node_value,
         leaf.width = width;
         leaf.height = height;
         leaf.rotation = rotation;
+        leaf.media_box = {std::min(final_media[0], final_media[2]), std::min(final_media[1], final_media[3]),
+                          std::max(final_media[0], final_media[2]), std::max(final_media[1], final_media[3])};
+        double crop[4];
+        const double* crop_src = ReadCropBox(*node_dict, index, crop) ? crop : inherited_crop;
+        if (crop_src != nullptr) {
+            const auto& m = leaf.media_box;
+            std::array<double, 4> c = {std::max(m[0], std::min(crop_src[0], crop_src[2])),
+                                       std::max(m[1], std::min(crop_src[1], crop_src[3])),
+                                       std::min(m[2], std::max(crop_src[0], crop_src[2])),
+                                       std::min(m[3], std::max(crop_src[1], crop_src[3]))};
+            if (c[2] > c[0] && c[3] > c[1]) {
+                leaf.crop_box = c;
+                leaf.has_crop_box = true;
+            }
+        }
 
         leaves.push_back(leaf);
     } else {
@@ -460,6 +485,21 @@ void ParseMediaBox(const Value& media_box_value, double out[4]) {
             throw std::runtime_error("/MediaBox element is not numeric");
         }
     }
+}
+
+bool ReadCropBox(const Dict& node, const ObjIndex& index, double out[4]) {
+    for (const auto& entry : node.entries) {
+        if (entry.first != "CropBox") continue;
+        const Value* v = Deref(entry.second, index);
+        if (v == nullptr) return false;
+        try {
+            ParseMediaBox(*v, out);
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 std::int32_t NormalizeRotation(std::int64_t raw_rotation) {

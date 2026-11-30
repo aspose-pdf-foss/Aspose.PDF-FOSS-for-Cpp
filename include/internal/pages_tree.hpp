@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -15,6 +16,12 @@ struct LeafPage {
     double width;                // /MediaBox (urx - llx)
     double height;               // /MediaBox (ury - lly)
     std::int32_t rotation;       // {0, 90, 180, 270}
+    // /MediaBox normalised to [llx lly urx ury] (llx <= urx, lly <= ury).
+    std::array<double, 4> media_box{};
+    // /CropBox (inherited like /MediaBox), normalised and clipped to the
+    // media box (§14.11.2); `has_crop_box` false when no node sets one.
+    std::array<double, 4> crop_box{};
+    bool has_crop_box = false;
 };
 
 // Preorder-sorted list of every leaf reachable from the
