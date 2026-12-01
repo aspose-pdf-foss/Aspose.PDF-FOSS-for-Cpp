@@ -1148,18 +1148,107 @@ std::vector<std::byte> ExpandBilevelToRgba8(
     return out;
 }
 
-// Read /ColorSpace into one of three v1-supported tags + an
-// optional Indexed palette. Out-of-scope colour spaces (ICC,
-// /Pattern, /CalRGB, etc.) return tag = "Unsupported" and the
+// Read /ColorSpace into one of three device tags + an optional
+// Indexed palette. CIE-based spaces (CalGray, CalRGB, Lab, ICCBased)
+// carry the device tag with their component count plus `managed`, the
+// colour space that converts their samples to sRGB (§8.6.5). Other
+// spaces (/Pattern, Separation, ...) return tag = "Unsupported" and the
 // caller records the image as None.
 struct ResolvedColorSpace {
     // DeviceRGB | DeviceGray | DeviceCMYK | Indexed | Unsupported
     std::string tag = "Unsupported";
     std::vector<std::byte> palette;    // valid only for Indexed
     std::uint32_t hival = 0;           // valid only for Indexed
+    // CIE-based space: converts components to sRGB. A sample byte v maps
+    // to the component ranges[2i] + v / 255 * (ranges[2i+1] - ranges[2i])
+    // (the default /Decode, §8.9.5.2).
+    std::shared_ptr<const foundation::shading::ColorSpace> managed;
+    std::vector<double> ranges;
 };
 
-ResolvedColorSpace ResolveColorSpace(const Dump& dump,
+foundation::shading::Context ShadingContext(std::span<const std::byte> pdf_bytes, const Dump& dump);
+
+// One sample tuple (8-bit components) of a CIE-based space to sRGB bytes.
+std::array<std::uint8_t, 3> ManagedRgb(const ResolvedColorSpace& cs, const std::uint8_t* s) {
+    const int n = std::min(cs.managed->Components(), 8);
+    std::array<double, 8> comp{};
+    for (int i = 0; i < n; ++i) {
+        const auto iu = static_cast<std::size_t>(i);
+        const double lo = 2 * iu + 1 < cs.ranges.size() ? cs.ranges[2 * iu] : 0.0;
+        const double hi = 2 * iu + 1 < cs.ranges.size() ? cs.ranges[2 * iu + 1] : 1.0;
+        comp[iu] = lo + s[iu] / 255.0 * (hi - lo);
+    }
+    const auto c = cs.managed->ToRgb(std::span<const double>(comp.data(), static_cast<std::size_t>(n)));
+    return {foundation::colorspace::Quantize(c.r), foundation::colorspace::Quantize(c.g),
+            foundation::colorspace::Quantize(c.b)};
+}
+
+// Convert `count` pixels of `comps` interleaved 8-bit samples through a
+// CIE-based space into the RGB lanes of RGBA8 `dst` (alpha untouched).
+// Results are memoised per distinct sample tuple.
+void ConvertManaged(const ResolvedColorSpace& cs, const std::uint8_t* src, std::size_t comps,
+                    std::size_t count, std::byte* dst) {
+    if (comps == 1) {
+        std::array<std::array<std::uint8_t, 3>, 256> lut;
+        for (int v = 0; v < 256; ++v) {
+            const auto b = static_cast<std::uint8_t>(v);
+            lut[static_cast<std::size_t>(v)] = ManagedRgb(cs, &b);
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& c = lut[src[i]];
+            for (std::size_t k = 0; k < 3; ++k) dst[i * 4 + k] = static_cast<std::byte>(c[k]);
+        }
+        return;
+    }
+    std::map<std::uint32_t, std::array<std::uint8_t, 3>> memo;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::uint8_t* p = src + i * comps;
+        std::uint32_t key = 0;
+        for (std::size_t k = 0; k < comps && k < 4; ++k) key = (key << 8) | p[k];
+        auto it = memo.find(key);
+        if (it == memo.end()) {
+            if (memo.size() > (std::size_t{1} << 20)) memo.clear();
+            it = memo.emplace(key, ManagedRgb(cs, p)).first;
+        }
+        for (std::size_t k = 0; k < 3; ++k) dst[i * 4 + k] = static_cast<std::byte>(it->second[k]);
+    }
+}
+
+// Raw 8-bit samples of a CIE-based space to RGBA8.
+std::vector<std::byte> ExpandManagedToRgba8(std::span<const std::byte> raw, std::uint32_t width,
+                                            std::uint32_t height, const ResolvedColorSpace& cs) {
+    const auto comps = static_cast<std::size_t>(cs.managed->Components());
+    const std::size_t count = static_cast<std::size_t>(width) * height;
+    if (comps < 1 || comps > 4 || raw.size() < count * comps) return {};
+    std::vector<std::byte> out(count * 4u, static_cast<std::byte>(255));
+    ConvertManaged(cs, reinterpret_cast<const std::uint8_t*>(raw.data()), comps, count, out.data());
+    return out;
+}
+
+// Re-colour an RGBA8 image a codec already converted (DCT, JPX) through
+// a CIE-based space: gray and RGB spaces take the decoded lanes back as
+// their samples, a CMYK space takes `cmyk` (the codec's raw samples)
+// when available. Leaves `rgba` alone when the samples are unknown.
+void RecolourManaged(const ResolvedColorSpace& cs, std::vector<std::byte>& rgba,
+                     const std::vector<std::byte>& cmyk = {}) {
+    if (!cs.managed) return;
+    const int n = cs.managed->Components();
+    const std::size_t count = rgba.size() / 4;
+    if (n == 4) {
+        if (cmyk.size() != count * 4) return;
+        ConvertManaged(cs, reinterpret_cast<const std::uint8_t*>(cmyk.data()), 4, count, rgba.data());
+        return;
+    }
+    if (n != 1 && n != 3) return;
+    const auto nu = static_cast<std::size_t>(n);
+    std::vector<std::uint8_t> samples(count * nu);
+    for (std::size_t i = 0; i < count; ++i)
+        for (std::size_t k = 0; k < nu; ++k) samples[i * nu + k] = std::to_integer<std::uint8_t>(rgba[i * 4 + k]);
+    ConvertManaged(cs, samples.data(), nu, count, rgba.data());
+}
+
+ResolvedColorSpace ResolveColorSpace(std::span<const std::byte> pdf_bytes,
+                                     const Dump& dump,
                                      const Value* cs_v) {
     ResolvedColorSpace out;
     if (!cs_v) {
@@ -1194,9 +1283,9 @@ ResolvedColorSpace ResolveColorSpace(const Dump& dump,
         // recursively to its device-component count, then convert each
         // palette entry into the RGB triples the Indexed expander reads.
         // Lookup must be a literal string (stream form not yet
-        // supported; ResolveColorSpace has no stream-decode access).
+        // supported here).
         const ResolvedColorSpace base =
-            ResolveColorSpace(dump, &arr->items[1]);
+            ResolveColorSpace(pdf_bytes, dump, &arr->items[1]);
         int base_comps = 0;
         if (base.tag == "DeviceGray")      base_comps = 1;
         else if (base.tag == "DeviceRGB")  base_comps = 3;
@@ -1223,7 +1312,15 @@ ResolvedColorSpace ResolveColorSpace(const Dump& dump,
             const std::byte* srcp =
                 lut.data() + e * static_cast<std::size_t>(base_comps);
             std::byte r, g, b;
-            if (base_comps == 1) {
+            if (base.managed) {
+                std::array<std::uint8_t, 4> smp{};
+                for (int k = 0; k < base_comps; ++k)
+                    smp[static_cast<std::size_t>(k)] = std::to_integer<std::uint8_t>(srcp[k]);
+                const auto c = ManagedRgb(base, smp.data());
+                r = static_cast<std::byte>(c[0]);
+                g = static_cast<std::byte>(c[1]);
+                b = static_cast<std::byte>(c[2]);
+            } else if (base_comps == 1) {
                 r = g = b = srcp[0];
             } else if (base_comps == 3) {
                 r = srcp[0]; g = srcp[1]; b = srcp[2];
@@ -1250,37 +1347,37 @@ ResolvedColorSpace ResolveColorSpace(const Dump& dump,
         out.tag = "Indexed";
         return out;
     }
-    if (*family == "ICCBased" && arr->items.size() >= 2) {
-        // [/ICCBased <stream>]. The ICC profile itself is not
-        // applied (colour management is out of scope); we honour
-        // the stream's /N component count and treat the data as the
-        // matching device space, the PDF-sanctioned fallback when
-        // no /DefaultGray|RGB|CMYK override is present (§8.6.5.5).
-        const auto* sresolved = Resolve(dump, arr->items[1]);
-        if (const auto* st = sresolved
-                ? std::get_if<foundation::objects::Stream>(
-                      &sresolved->v) : nullptr) {
-            const auto* n_v = DictGet(st->header, "N");
-            const auto n = n_v
-                ? static_cast<int>(AsNumber(*n_v)) : 0;
-            if (n == 1) out.tag = "DeviceGray";
-            else if (n == 3) out.tag = "DeviceRGB";
-            else if (n == 4) out.tag = "DeviceCMYK";
+    if (*family == "ICCBased" || *family == "CalRGB" || *family == "CalGray" || *family == "Lab") {
+        // CIE-based spaces (§8.6.5): convert through the profile /
+        // calibration. ICCBased falls back to its /Alternate or the
+        // device space with /N components when the profile is unusable.
+        out.managed = foundation::shading::ColorSpace::Load(ShadingContext(pdf_bytes, dump), *resolved);
+        if (!out.managed) return out;
+        const int n = out.managed->Components();
+        if (n == 1) out.tag = "DeviceGray";
+        else if (n == 3) out.tag = "DeviceRGB";
+        else if (n == 4) out.tag = "DeviceCMYK";
+        else { out.managed.reset(); return out; }
+        for (int i = 0; i < n; ++i) { out.ranges.push_back(0.0); out.ranges.push_back(1.0); }
+        const Value* d_v = arr->items.size() >= 2 ? Resolve(dump, arr->items[1]) : nullptr;
+        const foundation::objects::Dict* d = nullptr;
+        if (d_v) {
+            if (const auto* st = std::get_if<foundation::objects::Stream>(&d_v->v)) d = &st->header;
+            else d = std::get_if<foundation::objects::Dict>(&d_v->v);
         }
-        return out;
-    }
-    if (*family == "CalRGB") {
-        // [/CalRGB <dict>]. Calibrated RGB (§8.6.5.3). Colour management
-        // (white point / gamma / matrix) is out of scope; map to the
-        // device space with the same component count — the PDF-sanctioned
-        // device fallback. Without this a CalRGB image is dropped and the
-        // page renders blank (field reproducers 33306_whitepoint*).
-        out.tag = "DeviceRGB";
-        return out;
-    }
-    if (*family == "CalGray") {
-        // [/CalGray <dict>] (§8.6.5.2) → DeviceGray, same as CalRGB.
-        out.tag = "DeviceGray";
+        const Value* range_v = d ? DictGet(*d, "Range") : nullptr;
+        const auto* range_r = range_v ? Resolve(dump, *range_v) : nullptr;
+        const auto* range_a = range_r ? std::get_if<foundation::objects::Array>(&range_r->v) : nullptr;
+        if (*family == "Lab") {
+            // L* is 0..100; a*, b* follow /Range (default -100..100).
+            out.ranges = {0.0, 100.0, -100.0, 100.0, -100.0, 100.0};
+            if (range_a && range_a->items.size() >= 4)
+                for (std::size_t i = 0; i < 4; ++i) out.ranges[2 + i] = AsNumber(range_a->items[i]);
+        } else if (*family == "ICCBased" && range_a &&
+                   range_a->items.size() >= static_cast<std::size_t>(2 * n)) {
+            for (std::size_t i = 0; i < static_cast<std::size_t>(2 * n); ++i)
+                out.ranges[i] = AsNumber(range_a->items[i]);
+        }
         return out;
     }
     if (*family == "DeviceRGB" || *family == "RGB") {
@@ -1508,9 +1605,11 @@ ResolvedImage BuildResolvedImageBase(
         ? static_cast<std::uint32_t>(AsNumber(*bpc_v))
         : 8u;
 
-    const auto cs = ResolveColorSpace(
-        dump, DictGet(st.header, "ColorSpace"));
+    auto cs = ResolveColorSpace(
+        pdf_bytes, dump, DictGet(st.header, "ColorSpace"));
     if (cs.tag == "Unsupported") return out;
+    // A soft mask's samples are opacities, not colours.
+    if (for_mask) cs.managed.reset();
 
     // Decode the /Filter chain. v1 honours single-filter:
     // FlateDecode, DCTDecode, JPXDecode, CCITTFaxDecode, JBIG2Decode.
@@ -1560,8 +1659,9 @@ ResolvedImage BuildResolvedImageBase(
             : (cs.tag == "DeviceGray") ? 1u
             : (cs.tag == "DeviceCMYK") ? 4u : 0u;
         if (comps == 0) return out;
-        std::vector<std::byte> rgba =
-            ExpandRawToRgba8(raw, width, height, comps);
+        std::vector<std::byte> rgba = cs.managed
+            ? ExpandManagedToRgba8(raw, width, height, cs)
+            : ExpandRawToRgba8(raw, width, height, comps);
         if (rgba.empty()) return out;
         out.valid = true;
         out.width = width;
@@ -1626,8 +1726,9 @@ ResolvedImage BuildResolvedImageBase(
                 width, height, comps);
             std::span<const std::byte> dec_span(
                 decoded.data(), decoded.size());
-            std::vector<std::byte> rgba =
-                ExpandRawToRgba8(dec_span, width, height, comps);
+            std::vector<std::byte> rgba = cs.managed
+                ? ExpandManagedToRgba8(dec_span, width, height, cs)
+                : ExpandRawToRgba8(dec_span, width, height, comps);
             if (rgba.empty()) return out;
             out.valid = true;
             out.width = width;
@@ -1647,6 +1748,7 @@ ResolvedImage BuildResolvedImageBase(
                     || dec.width == 0 || dec.height == 0) {
                 return out;
             }
+            RecolourManaged(cs, dec.pixels, dec.cmyk);
             out.valid = true;
             out.width = dec.width;
             out.height = dec.height;
@@ -1674,6 +1776,7 @@ ResolvedImage BuildResolvedImageBase(
                     }
                 }
             }
+            RecolourManaged(cs, dec.pixels);
             out.valid = true;
             out.width = dec.width;
             out.height = dec.height;

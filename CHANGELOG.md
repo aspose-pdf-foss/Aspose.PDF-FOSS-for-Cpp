@@ -101,8 +101,19 @@ may change in any release.
   constraints. Revocation is not checked; `ValidationMode::Strict` therefore ends `Undefined`.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
+- Colour management when rendering: `/ICCBased` colour spaces now convert through their embedded
+  ICC profile (v2 and v4; matrix/TRC, lut8, lut16 and lutAtoB transforms with an XYZ or Lab PCS,
+  gray, RGB, CMYK and n-colour inputs), and `/CalGray` and `/CalRGB` through their white point,
+  gamma and matrix. Both go to sRGB with the relative colorimetric intent. This applies to fills,
+  strokes, shadings and images, including the Indexed palettes over these spaces and CMYK JPEG
+  images with an ICC profile. Lab images now render; they used to be dropped. These spaces used
+  to be treated as the device space with the same number of components. Absolute colorimetric,
+  black point compensation and `/DefaultRGB`-style resource overrides are not implemented.
 
 ### Changed
+
+- Lab colours with a white point other than D65 are now adapted to sRGB's white (Bradford). A D50
+  Lab white used to come out yellowish.
 
 - `CheckboxField::Value(name)` also sets `Checked` (false for `""` and `"Off"`), and on a check
   box whose widgets have different on-states it selects the widget shown on.

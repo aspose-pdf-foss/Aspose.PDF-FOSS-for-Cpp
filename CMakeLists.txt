@@ -230,6 +230,7 @@ set(ASPOSE_PDF_FOSS_SOURCES
   src/internal/text_extractor.cpp
   src/internal/transform.cpp
   src/internal/colorspace.cpp
+  src/internal/icc.cpp
   src/internal/rasterizer.cpp
   src/internal/dctdecode.cpp
   src/internal/jpx.cpp

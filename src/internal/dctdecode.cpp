@@ -1020,7 +1020,7 @@ float SampleBilinear(const ComponentInfo& c, float out_x, float out_y,
          +         fx  *         fy  * v11;
 }
 
-std::vector<std::byte> AssembleRGBA(const FrameInfo& f) {
+std::vector<std::byte> AssembleRGBA(const FrameInfo& f, std::vector<std::byte>* cmyk_out) {
     std::vector<std::byte> rgba(std::size_t(f.width) * f.height * 4);
     if (f.components.size() == 1) {
         const ComponentInfo& y = f.components[0];
@@ -1051,6 +1051,7 @@ std::vector<std::byte> AssembleRGBA(const FrameInfo& f) {
         const ComponentInfo& c2 = f.components[2];
         const ComponentInfo& c3 = f.components[3];
         const bool ycck = (f.adobe_transform == 2);
+        if (cmyk_out) cmyk_out->resize(std::size_t(f.width) * f.height * 4);
         for (std::uint32_t row = 0; row < f.height; ++row) {
             std::byte* dst = rgba.data() + std::size_t(row) * f.width * 4u;
             for (std::uint32_t col = 0; col < f.width; ++col) {
@@ -1079,6 +1080,13 @@ std::vector<std::byte> AssembleRGBA(const FrameInfo& f) {
                     Yk = 255.0f - s2; K = 255.0f - s3;
                 } else {
                     C = s0; M = s1; Yk = s2; K = s3;
+                }
+                if (cmyk_out) {
+                    std::byte* q = cmyk_out->data() + (std::size_t(row) * f.width + col) * 4u;
+                    q[0] = std::byte(clamp255(C));
+                    q[1] = std::byte(clamp255(M));
+                    q[2] = std::byte(clamp255(Yk));
+                    q[3] = std::byte(clamp255(K));
                 }
                 // CMYK → RGB, subtractive (§8.6.4.4): chan =
                 // (1 - c) * (1 - k), matching foundation::colorspace.
@@ -1260,9 +1268,9 @@ DecodedImage Decode(std::span<const std::byte> input) {
     if (!sof_seen) Fail("no SOF marker");
 
     Finalize(frame, quant);
-    auto rgba = AssembleRGBA(frame);
-
     DecodedImage out;
+    auto rgba = AssembleRGBA(frame, &out.cmyk);
+
     out.width = frame.width;
     out.height = frame.height;
     out.components = 4;

@@ -1,5 +1,7 @@
 #include "shading.hpp"
 
+#include "icc.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -521,29 +523,54 @@ private:
     int n_;
 };
 
-// CIE L*a*b* (§8.6.5.4), D65-adapted to sRGB.
+// CIE L*a*b* (§8.6.5.4): XYZ relative to /WhitePoint, Bradford-adapted to
+// D50 and converted to sRGB (relative colorimetric).
 class LabSpace : public ColorSpace {
 public:
-    std::array<double, 3> white{0.9505, 1.0, 1.089};
+    icc::Xyz white{0.9505, 1.0, 1.089};
     std::array<double, 4> range{-100, 100, -100, 100};
     int Components() const override { return 3; }
     colorspace::ColorRgb ToRgb(std::span<const double> c) const override {
         const double L = c.size() > 0 ? std::clamp(c[0], 0.0, 100.0) : 0.0;
         const double a = c.size() > 1 ? std::clamp(c[1], range[0], range[1]) : 0.0;
         const double b = c.size() > 2 ? std::clamp(c[2], range[2], range[3]) : 0.0;
-        auto g = [](double x) { return x >= 6.0 / 29.0 ? x * x * x : 108.0 / 841.0 * (x - 4.0 / 29.0); };
-        const double M = (L + 16.0) / 116.0;
-        const double X = white[0] * g(M + a / 500.0);
-        const double Y = white[1] * g(M);
-        const double Z = white[2] * g(M - b / 200.0);
-        double r = 3.2406 * X - 1.5372 * Y - 0.4986 * Z;
-        double gg = -0.9689 * X + 1.8758 * Y + 0.0415 * Z;
-        double bl = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
-        auto gamma = [](double v) {
-            v = std::clamp(v, 0.0, 1.0);
-            return v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055;
-        };
-        return {gamma(r), gamma(gg), gamma(bl)};
+        return icc::D50XyzToSrgb(icc::AdaptToD50(icc::LabToXyz(L, a, b, white), white));
+    }
+};
+
+// /CalGray and /CalRGB (§8.6.5.2, §8.6.5.3).
+class CalGraySpace : public ColorSpace {
+public:
+    icc::CalGray cal;
+    int Components() const override { return 1; }
+    colorspace::ColorRgb ToRgb(std::span<const double> c) const override { return cal.ToSrgb(c.empty() ? 0.0 : c[0]); }
+};
+
+class CalRgbSpace : public ColorSpace {
+public:
+    icc::CalRgb cal;
+    int Components() const override { return 3; }
+    colorspace::ColorRgb ToRgb(std::span<const double> c) const override { return cal.ToSrgb(c); }
+};
+
+// /ICCBased with a profile this code evaluates (§8.6.5.5). Components are
+// normalised through /Range before they reach the profile.
+class IccSpace : public ColorSpace {
+public:
+    std::shared_ptr<const icc::Profile> profile;
+    std::vector<double> range;  // 2 per component
+    int Components() const override { return profile->Components(); }
+    colorspace::ColorRgb ToRgb(std::span<const double> c) const override {
+        std::array<double, 16> v{};
+        const int n = Components();
+        for (int i = 0; i < n && i < 16; ++i) {
+            const auto iu = static_cast<std::size_t>(i);
+            const double x = iu < c.size() ? c[iu] : 0.0;
+            const double lo = 2 * iu + 1 < range.size() ? range[2 * iu] : 0.0;
+            const double hi = 2 * iu + 1 < range.size() ? range[2 * iu + 1] : 1.0;
+            v[iu] = hi != lo ? (x - lo) / (hi - lo) : 0.0;
+        }
+        return profile->ToSrgb(std::span<const double>(v.data(), static_cast<std::size_t>(n)));
     }
 };
 
@@ -585,8 +612,8 @@ std::shared_ptr<const ColorSpace> LoadSpace(const Context& ctx, const Value& v, 
     const Value* r = ctx.resolve(v);
     if (!r) return nullptr;
     if (const auto* name = std::get_if<std::string>(&r->v)) {
-        if (*name == "DeviceGray" || *name == "G" || *name == "CalGray") return std::make_shared<DeviceSpace>(1);
-        if (*name == "DeviceRGB" || *name == "RGB" || *name == "CalRGB") return std::make_shared<DeviceSpace>(3);
+        if (*name == "DeviceGray" || *name == "G") return std::make_shared<DeviceSpace>(1);
+        if (*name == "DeviceRGB" || *name == "RGB") return std::make_shared<DeviceSpace>(3);
         if (*name == "DeviceCMYK" || *name == "CMYK") return std::make_shared<DeviceSpace>(4);
         return nullptr;
     }
@@ -596,15 +623,38 @@ std::shared_ptr<const ColorSpace> LoadSpace(const Context& ctx, const Value& v, 
     const auto* fam = fam_v ? std::get_if<std::string>(&fam_v->v) : nullptr;
     if (!fam) return nullptr;
     const std::string& f = *fam;
-    if (f == "DeviceGray" || f == "CalGray") return std::make_shared<DeviceSpace>(1);
-    if (f == "DeviceRGB" || f == "CalRGB") return std::make_shared<DeviceSpace>(3);
-    if (f == "DeviceCMYK") return std::make_shared<DeviceSpace>(4);
+    if (f == "DeviceGray" || f == "G") return std::make_shared<DeviceSpace>(1);
+    if (f == "DeviceRGB" || f == "RGB") return std::make_shared<DeviceSpace>(3);
+    if (f == "DeviceCMYK" || f == "CMYK") return std::make_shared<DeviceSpace>(4);
+    if (f == "CalGray" || f == "CalRGB") {
+        const Dict* d = arr->items.size() >= 2 ? DictOf(ctx.resolve(arr->items[1])) : nullptr;
+        icc::Xyz white{0.9505, 1.0, 1.089};
+        if (d) {
+            const auto wp = Nums(ctx, Get(*d, "WhitePoint"));
+            if (wp.size() >= 3 && wp[0] > 0 && wp[1] > 0 && wp[2] > 0) white = {wp[0], wp[1], wp[2]};
+        }
+        if (f == "CalGray") {
+            auto cg = std::make_shared<CalGraySpace>();
+            cg->cal.white = white;
+            if (d) cg->cal.gamma = DictNum(ctx, *d, "Gamma", 1.0);
+            return cg;
+        }
+        auto cr = std::make_shared<CalRgbSpace>();
+        cr->cal.white = white;
+        if (d) {
+            const auto g = Nums(ctx, Get(*d, "Gamma"));
+            if (g.size() >= 3) cr->cal.gamma = {g[0], g[1], g[2]};
+            const auto m = Nums(ctx, Get(*d, "Matrix"));
+            if (m.size() >= 9) std::copy_n(m.begin(), 9, cr->cal.matrix.begin());
+        }
+        return cr;
+    }
     if (f == "Lab") {
         auto lab = std::make_shared<LabSpace>();
         if (arr->items.size() >= 2) {
             if (const Dict* d = DictOf(ctx.resolve(arr->items[1]))) {
                 const auto wp = Nums(ctx, Get(*d, "WhitePoint"));
-                if (wp.size() >= 3) lab->white = {wp[0], wp[1], wp[2]};
+                if (wp.size() >= 3 && wp[0] > 0 && wp[1] > 0 && wp[2] > 0) lab->white = {wp[0], wp[1], wp[2]};
                 const auto rg = Nums(ctx, Get(*d, "Range"));
                 if (rg.size() >= 4) lab->range = {rg[0], rg[1], rg[2], rg[3]};
             }
@@ -612,8 +662,20 @@ std::shared_ptr<const ColorSpace> LoadSpace(const Context& ctx, const Value& v, 
         return lab;
     }
     if (f == "ICCBased" && arr->items.size() >= 2) {
-        const Dict* d = DictOf(ctx.resolve(arr->items[1]));
+        const Value* sv = ctx.resolve(arr->items[1]);
+        const Dict* d = DictOf(sv);
         if (!d) return nullptr;
+        const int n_decl = static_cast<int>(DictNum(ctx, *d, "N", 0));
+        if (const auto* st = std::get_if<Stream>(&sv->v)) {
+            const auto bytes = ctx.decode(*st);
+            auto profile = icc::Profile::ParseCached(bytes);
+            if (profile && (n_decl == 0 || profile->Components() == n_decl)) {
+                auto s = std::make_shared<IccSpace>();
+                s->profile = std::move(profile);
+                s->range = Nums(ctx, Get(*d, "Range"));
+                return s;
+            }
+        }
         if (const Value* alt = Get(*d, "Alternate")) {
             if (auto s = LoadSpace(ctx, *alt, depth + 1)) return s;
         }

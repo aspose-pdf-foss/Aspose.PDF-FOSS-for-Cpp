@@ -1,0 +1,13 @@
+# x y r g b  (72 dpi, top-down pixel; Little CMS sRGB) # what
+25 25 186 69 158 # fill cmyk_lut16_v2
+65 25 236 109 49 # fill rgb_matrix_v2
+105 25 77 176 227 # fill calrgb
+145 25 100 100 100 # fill calgray
+185 25 171 171 171 # fill gray_table_v2
+17 75 248 0 87 # image icc rgb left
+32 75 0 204 112 # image icc rgb right
+65 68 255 210 0 # indexed icc top
+65 83 0 77 196 # indexed icc bottom
+105 75 180 95 59 # cmyk jpeg icc (decoded (40, 150, 200, 30))
+137 75 40 227 109 # calrgb image left
+152 75 243 139 10 # calrgb image right

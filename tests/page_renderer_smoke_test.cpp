@@ -511,9 +511,10 @@ TEST(PageRendererSmoke, ImageMaskJbig2_UsesInversePolarity) {
 
 // ---------------------------------------------------------------------------
 // image_calrgb.pdf: a 2x1 image (left black, right white) in a [/CalRGB …]
-// colour space (§8.6.5.3) drawn over a white page. Colour management is out
-// of scope, so the renderer maps CalRGB to its DeviceRGB device fallback; a
-// renderer that treats CalRGB as Unsupported drops the image and the page
+// colour space (§8.6.5.3) drawn over a white page. The renderer converts
+// CalRGB through its calibration (foundation::icc; colour accuracy is
+// covered by icc_color_smoke_test); a renderer that treats CalRGB as
+// Unsupported drops the image and the page
 // stays white (field reproducers 33306_whitepoint*). Discriminator: the left
 // half is black (image rendered), not white (image dropped).
 // ---------------------------------------------------------------------------

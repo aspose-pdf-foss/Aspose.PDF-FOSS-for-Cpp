@@ -19,6 +19,11 @@ struct DecodedImage {
     std::uint32_t height;      // in pixels, from the JPEG SOF marker
     std::uint32_t components;  // always 4 (RGBA) in v1
     std::vector<std::byte> pixels;  // width * height * 4 bytes
+    // For a 4-component (CMYK / YCCK) JPEG: the C, M, Y, K samples before
+    // the naive CMYK -> RGB conversion of `pixels` (Adobe inversion and
+    // YCCK already undone), 4 bytes per pixel. Empty otherwise. Lets a
+    // caller with an ICC profile convert the original colours.
+    std::vector<std::byte> cmyk;
 };
 
 // One-shot lossy-decode adapter around libjpeg-turbo. input is a
