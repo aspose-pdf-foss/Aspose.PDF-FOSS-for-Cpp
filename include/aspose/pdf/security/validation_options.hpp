@@ -9,9 +9,15 @@
 // Mirrors Aspose.Pdf.Security: ValidationMode, ValidationMethod,
 // CheckCertificateChain and RequestTimeout. There is no system certificate
 // store here, so the trust anchors are given explicitly with
-// AddTrustedCertificate (a library extension). Revocation (OCSP / CRL)
-// needs the network and is not checked: in Strict mode a validation that
-// would need it ends Undefined.
+// AddTrustedCertificate (a library extension).
+//
+// Revocation is checked offline, from CRLs and OCSP responses that are
+// already at hand: embedded in the signature (adbe-revocationInfoArchival,
+// the CMS crls field), in the document's /DSS (/CRLs, /OCSPs; /Certs also
+// join the chain building), or given with AddCrl / AddOcspResponse (library
+// extensions). Nothing is fetched over the network, so RequestTimeout has
+// no effect. Every certificate of the chain below the trust anchor is
+// checked at the signing time.
 // =============================================================================
 
 #include <string>
@@ -22,10 +28,17 @@ namespace Aspose::Pdf::Security {
 
 enum class ValidationMode : int {
     None = 0,       // the cryptographic check only
-    OnlyCheck = 1,  // also the certificate chain when CheckCertificateChain
-    Strict = 2,     // also revocation, which is not available: Undefined
+    // Also the certificate chain when CheckCertificateChain; revocation
+    // data that is available is used (a revoked certificate fails), and a
+    // certificate without any is accepted.
+    OnlyCheck = 1,
+    // Like OnlyCheck, but every certificate below the trust anchor needs a
+    // usable CRL or OCSP answer; without one the result is Undefined.
+    Strict = 2,
 };
 
+// Which revocation sources count: Ocsp or Crl alone, or both (Auto, All;
+// a revocation from either source wins).
 enum class ValidationMethod : int {
     Auto = 0,
     Ocsp = 1,
@@ -62,12 +75,21 @@ public:
     void AddTrustedCertificate(const std::string& file) { trusted_.push_back(file); }
     const std::vector<std::string>& TrustedCertificates() const noexcept { return trusted_; }
 
+    // Revocation data from files: a CRL (DER, or PEM "X509 CRL"), an OCSP
+    // response (DER OCSPResponse or BasicOCSPResponse, or PEM).
+    void AddCrl(const std::string& file) { crls_.push_back(file); }
+    const std::vector<std::string>& Crls() const noexcept { return crls_; }
+    void AddOcspResponse(const std::string& file) { ocsps_.push_back(file); }
+    const std::vector<std::string>& OcspResponses() const noexcept { return ocsps_; }
+
 private:
     ValidationMode mode_ = ValidationMode::OnlyCheck;
     ValidationMethod method_ = ValidationMethod::Auto;
     bool check_chain_ = true;
     int request_timeout_ = 0;
     std::vector<std::string> trusted_;
+    std::vector<std::string> crls_;
+    std::vector<std::string> ocsps_;
 };
 
 class ValidationResult {

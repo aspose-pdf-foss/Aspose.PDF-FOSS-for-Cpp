@@ -146,15 +146,22 @@ Certificate ParseCertificate(std::span<const std::byte> der) {
         if (tbs[k].tag != 0xA3) continue;
         for (const Node& ext : Children(ReadOne(tbs[k].content))) {
             const auto e = Children(ext);
-            if (e.size() < 2 || Oid(e[0]) != "2.5.29.19") continue;
-            const Node value = e.back();  // OCTET STRING { BasicConstraints }
-            const auto bc = Children(ReadOne(value.content));
-            if (!bc.empty() && bc[0].tag == 0x01 && !bc[0].content.empty())
-                c.is_ca = bc[0].content[0] != std::byte{0};
+            if (e.size() < 2) continue;
+            const std::string ext_oid = Oid(e[0]);
+            const Node value = e.back();  // OCTET STRING { extension value }
+            if (ext_oid == "2.5.29.19") {  // basicConstraints
+                const auto bc = Children(ReadOne(value.content));
+                if (!bc.empty() && bc[0].tag == 0x01 && !bc[0].content.empty())
+                    c.is_ca = bc[0].content[0] != std::byte{0};
+            } else if (ext_oid == "2.5.29.37") {  // extKeyUsage
+                for (const Node& purpose : Children(ReadOne(value.content)))
+                    if (purpose.tag == 0x06) c.ext_key_usage.push_back(Oid(purpose));
+            }
         }
     }
     const auto spki = Children(tbs[i + 5]);
     if (spki.size() == 2 && spki[1].tag == 0x03 && !spki[1].content.empty()) {
+        c.public_key_bits = Copy(spki[1].content.subspan(1));
         const auto alg = Children(spki[0]);
         if (!alg.empty() && Oid(alg[0]) == "1.2.840.113549.1.1.1") {
             const Node key = ReadOne(spki[1].content.subspan(1));

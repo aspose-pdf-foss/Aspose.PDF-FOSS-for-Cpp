@@ -98,7 +98,17 @@ may change in any release.
   `Security::ValidationOptions` / `ValidationResult` check, after the signature itself, the signer's
   chain up to trusted certificates given with `ValidationOptions::AddTrustedCertificate` (PEM or
   DER): every link's signature (RSA, RSA-PSS, ECDSA), validity at the signing time and CA
-  constraints. Revocation is not checked; `ValidationMode::Strict` therefore ends `Undefined`.
+  constraints.
+- Offline revocation checking in that validation: CRLs and OCSP responses embedded in the
+  signature (`adbe-revocationInfoArchival`, the CMS `crls` field), stored in the document's `/DSS`
+  (whose `/Certs` also help build the chain), or given with the new
+  `ValidationOptions::AddCrl` / `AddOcspResponse` (DER or PEM). Every certificate below the trust
+  anchor is checked at the signing time; a CRL must be signed by the issuer, an OCSP response by
+  the issuer or a responder it certified for OCSP signing, and either must still have been current
+  then. A revocation after the signing time does not count unless the reason is key or CA
+  compromise. `ValidationMethod` picks OCSP, CRL or both. `ValidationMode::Strict` is `Valid` when
+  every certificate has an answer and `Undefined` when one lacks it; `OnlyCheck` uses whatever data
+  there is. Nothing is fetched over the network; indirect and delta CRLs are not supported.
 - `CheckboxField::AddOption` works on a check box loaded from a file: the new widget joins the
   field's existing ones (on the field's page unless one is given). It used to throw.
 - Colour management when rendering: `/ICCBased` colour spaces now convert through their embedded

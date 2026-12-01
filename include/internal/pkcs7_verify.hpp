@@ -36,6 +36,11 @@ Verification VerifyDetached(std::span<const std::byte> cms,
 struct CmsInfo {
     std::vector<der::Certificate> certificates;
     std::string signing_time;
+    // Revocation data the CMS carries (DER): the SignedData crls field and
+    // the adbe-revocationInfoArchival signed attribute
+    // (1.2.840.113583.1.1.8: CRLs and OCSPResponses).
+    std::vector<std::vector<std::byte>> crls;
+    std::vector<std::vector<std::byte>> ocsp_responses;
 };
 CmsInfo ReadCms(std::span<const std::byte> cms);
 
@@ -43,15 +48,23 @@ CmsInfo ReadCms(std::span<const std::byte> cms);
 // PKCS#1 v1.5, RSASSA-PSS or ECDSA).
 bool VerifyCertificateSignature(const der::Certificate& cert, const der::Certificate& issuer);
 
+// Whether `signature` over `message` verifies with `key`'s public key under
+// the DER AlgorithmIdentifier `alg_der` (RSA PKCS#1 v1.5, RSASSA-PSS,
+// ECDSA) — for CRLs and OCSP responses.
+bool VerifySignedData(const der::Certificate& key, std::span<const std::byte> alg_der,
+                      std::span<const std::byte> message, std::span<const std::byte> signature);
+
 // Certificate path validation (RFC 5280 §6, without policies or name
 // constraints): from `leaf` up through `pool` to one of `trusted`, each
 // link's signature verified, each certificate valid at `time`
 // ("YYYYMMDDHHMMSS"), and every issuer a CA (basicConstraints, or a
-// trusted certificate). Revocation is not checked.
+// trusted certificate). Revocation is checked separately
+// (foundation::revocation).
 struct ChainCheck {
     bool valid = false;
     std::string error;
     std::vector<std::string> path;  // subject common names, leaf first
+    std::vector<der::Certificate> certs;  // the path itself, leaf first
 };
 ChainCheck VerifyChain(const der::Certificate& leaf, const std::vector<der::Certificate>& pool,
                        const std::vector<der::Certificate>& trusted, const std::string& time);

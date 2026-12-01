@@ -56,6 +56,11 @@ struct Certificate {
     std::string not_after;
     // basicConstraints cA (false when the extension is absent).
     bool is_ca = false;
+    // subjectPublicKey BIT STRING bytes (without the unused-bits octet):
+    // what an OCSP CertID's issuerKeyHash hashes (RFC 6960 §4.1.1).
+    std::vector<std::byte> public_key_bits;
+    // extKeyUsage purposes (dotted OIDs; empty when absent).
+    std::vector<std::string> ext_key_usage;
 };
 
 // UTCTime / GeneralizedTime content as "YYYYMMDDHHMMSS" (UTC; "" when

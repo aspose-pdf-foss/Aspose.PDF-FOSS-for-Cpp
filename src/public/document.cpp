@@ -103,6 +103,7 @@
 #include "pages_tree.hpp"
 #include "pkcs7_sign.hpp"
 #include "pkcs7_verify.hpp"
+#include "revocation.hpp"
 #include "xml.hpp"
 #include "png_decoder.hpp"
 #include "truetype.hpp"
@@ -13011,32 +13012,27 @@ Document::SignatureCheck Document::VerifySignatureInternal(
 
 namespace {
 
-// Certificates from a PEM (every BEGIN CERTIFICATE block) or DER file.
-std::vector<foundation::der::Certificate> LoadCertificates(const std::string& path) {
-    std::vector<foundation::der::Certificate> out;
+// The DER objects in a file: every base64 block between "-----BEGIN"
+// and "-----END" lines of a PEM file, else the whole file as DER.
+std::vector<std::vector<std::byte>> LoadDerBlocks(const std::string& path, const char* what) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("Aspose::Pdf: cannot read certificate file " + path);
+    if (!in) throw std::runtime_error(std::string("Aspose::Pdf: cannot read ") + what + " file " + path);
     const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    auto parse = [&](const std::vector<std::byte>& der) {
-        try {
-            out.push_back(foundation::der::ParseCertificate(der));
-        } catch (const std::exception&) {
-        }
-    };
-    const std::string begin = "-----BEGIN CERTIFICATE-----", end = "-----END CERTIFICATE-----";
-    std::size_t at = data.find(begin);
+    std::vector<std::vector<std::byte>> out;
+    std::size_t at = data.find("-----BEGIN");
     if (at == std::string::npos) {
-        parse(std::vector<std::byte>(reinterpret_cast<const std::byte*>(data.data()),
-                                     reinterpret_cast<const std::byte*>(data.data()) + data.size()));
+        out.emplace_back(reinterpret_cast<const std::byte*>(data.data()),
+                         reinterpret_cast<const std::byte*>(data.data()) + data.size());
         return out;
     }
     while (at != std::string::npos) {
-        const std::size_t stop = data.find(end, at);
-        if (stop == std::string::npos) break;
+        const std::size_t body = data.find('\n', at);
+        const std::size_t stop = data.find("-----END", at);
+        if (body == std::string::npos || stop == std::string::npos || stop < body) break;
         std::vector<std::byte> der;
         std::uint32_t acc = 0;
         int bits = 0;
-        for (std::size_t i = at + begin.size(); i < stop; ++i) {
+        for (std::size_t i = body; i < stop; ++i) {
             const char c = data[i];
             int v = -1;
             if (c >= 'A' && c <= 'Z') v = c - 'A';
@@ -13052,10 +13048,34 @@ std::vector<foundation::der::Certificate> LoadCertificates(const std::string& pa
                 der.push_back(static_cast<std::byte>((acc >> bits) & 0xFF));
             }
         }
-        parse(der);
-        at = data.find(begin, stop);
+        out.push_back(std::move(der));
+        at = data.find("-----BEGIN", stop + 8);
     }
     return out;
+}
+
+// Certificates from a PEM (every certificate block) or DER file.
+std::vector<foundation::der::Certificate> LoadCertificates(const std::string& path) {
+    std::vector<foundation::der::Certificate> out;
+    for (const auto& der : LoadDerBlocks(path, "certificate")) {
+        try {
+            out.push_back(foundation::der::ParseCertificate(der));
+        } catch (const std::exception&) {
+        }
+    }
+    return out;
+}
+
+void AddCrl(foundation::revocation::Sources& src, std::span<const std::byte> der) {
+    if (auto crl = foundation::revocation::ParseCrl(der)) src.crls.push_back(std::move(*crl));
+}
+
+void AddOcsp(foundation::revocation::Sources& src, std::span<const std::byte> der) {
+    if (auto o = foundation::revocation::ParseOcsp(der)) src.ocsps.push_back(std::move(*o));
+}
+
+std::string ShowDate(const std::string& t) {
+    return t.size() >= 8 ? t.substr(0, 4) + "-" + t.substr(4, 2) + "-" + t.substr(6, 2) : t;
 }
 
 // Current UTC time as "YYYYMMDDHHMMSS".
@@ -13109,8 +13129,32 @@ bool Document::ValidateSignatureInternal(const std::string& field_name,
     std::vector<foundation::der::Certificate> trusted;
     for (const auto& path : options.TrustedCertificates())
         for (auto& c : LoadCertificates(path)) trusted.push_back(std::move(c));
-    const auto chain = foundation::pkcs7::VerifyChain(
-        *signer, info.certificates, trusted, info.signing_time.empty() ? NowUtc14() : info.signing_time);
+
+    // Revocation data: the CMS, the document's /DSS, the caller's files.
+    // /DSS /Certs also help build the chain.
+    foundation::revocation::Sources sources;
+    std::vector<foundation::der::Certificate> pool = info.certificates;
+    for (const auto& der : info.crls) AddCrl(sources, der);
+    for (const auto& der : info.ocsp_responses) AddOcsp(sources, der);
+    {
+        std::vector<std::vector<std::byte>> dss_crls, dss_ocsps, dss_certs;
+        CollectDssInternal(dss_crls, dss_ocsps, dss_certs);
+        for (const auto& der : dss_crls) AddCrl(sources, der);
+        for (const auto& der : dss_ocsps) AddOcsp(sources, der);
+        for (const auto& der : dss_certs) {
+            try {
+                pool.push_back(foundation::der::ParseCertificate(der));
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    for (const auto& path : options.Crls())
+        for (const auto& der : LoadDerBlocks(path, "CRL")) AddCrl(sources, der);
+    for (const auto& path : options.OcspResponses())
+        for (const auto& der : LoadDerBlocks(path, "OCSP response")) AddOcsp(sources, der);
+
+    const std::string time = info.signing_time.empty() ? NowUtc14() : info.signing_time;
+    const auto chain = foundation::pkcs7::VerifyChain(*signer, pool, trusted, time);
     if (!chain.valid) {
         result.Status(ValidationStatus::Invalid);
         result.Message(chain.error);
@@ -13118,14 +13162,82 @@ bool Document::ValidateSignatureInternal(const std::string& field_name,
     }
     std::string path;
     for (const auto& cn : chain.path) path += (path.empty() ? "" : " -> ") + cn;
-    if (options.Mode() == ValidationMode::Strict) {
+
+    // Revocation of every certificate below the trust anchor.
+    using Method = Aspose::Pdf::Security::ValidationMethod;
+    const bool use_ocsp = options.Method() != Method::Crl;
+    const bool use_crl = options.Method() != Method::Ocsp;
+    std::string checked, missing;
+    for (std::size_t i = 0; i + 1 < chain.certs.size(); ++i) {
+        const auto& cert = chain.certs[i];
+        const auto r = foundation::revocation::Check(cert, chain.certs[i + 1], sources, time, use_ocsp,
+                                                     use_crl, pool);
+        if (r.status == foundation::revocation::Status::Revoked) {
+            result.Status(ValidationStatus::Invalid);
+            result.Message("certificate \"" + cert.subject_cn + "\" was revoked on " + ShowDate(r.date) + " (" +
+                           r.source + ")");
+            return false;
+        }
+        if (r.status == foundation::revocation::Status::Good)
+            checked += (checked.empty() ? "" : ", ") + cert.subject_cn + " good (" + r.source + ")";
+        else
+            missing += (missing.empty() ? "\"" : ", \"") + cert.subject_cn + "\"";
+    }
+    if (options.Mode() == ValidationMode::Strict && !missing.empty()) {
         result.Status(ValidationStatus::Undefined);
-        result.Message("certificate chain " + path + " is valid; revocation could not be checked");
+        result.Message("certificate chain " + path + " is valid; no revocation information for " + missing);
         return false;
     }
     result.Status(ValidationStatus::Valid);
-    result.Message("certificate chain " + path);
+    std::string message = "certificate chain " + path;
+    if (!checked.empty()) message += "; revocation: " + checked;
+    if (!checked.empty() && !missing.empty()) message += "; not checked: " + missing;
+    result.Message(message);
     return true;
+}
+
+void Document::CollectDssInternal(std::vector<std::vector<std::byte>>& crls,
+                                  std::vector<std::vector<std::byte>>& ocsps,
+                                  std::vector<std::vector<std::byte>>& certs) const {
+    // /DSS << /CRLs [streams] /OCSPs [streams] /Certs [streams] >> in the
+    // catalog (ISO 32000-2 §12.8.4.3).
+    const auto base_span = std::span<const std::byte>(bytes_.data(), bytes_.size());
+    foundation::trailer::Trailer trailer_bundle;
+    foundation::objects::Dump dump;
+    try {
+        trailer_bundle = foundation::trailer::Parse(base_span);
+        dump = foundation::objects::Parse(base_span);
+    } catch (const std::exception&) {
+        return;
+    }
+    auto resolve = [&](const foundation::objects::Value* v) -> const foundation::objects::Value* {
+        if (v == nullptr) return nullptr;
+        if (const auto* r = std::get_if<foundation::objects::Ref>(&v->v)) {
+            const auto* obj = FindObject(dump, r->id);
+            return obj ? &obj->value : nullptr;
+        }
+        return v;
+    };
+    const auto* catalog = FindObject(dump, trailer_bundle.root_id);
+    const auto* cat = catalog ? std::get_if<foundation::objects::Dict>(&catalog->value.v) : nullptr;
+    const auto* dss_v = cat ? resolve(DictGet(*cat, "DSS")) : nullptr;
+    const auto* dss = dss_v ? std::get_if<foundation::objects::Dict>(&dss_v->v) : nullptr;
+    if (dss == nullptr) return;
+    auto each = [&](const char* key, auto&& fn) {
+        const auto* arr_v = resolve(DictGet(*dss, key));
+        const auto* arr = arr_v ? std::get_if<foundation::objects::Array>(&arr_v->v) : nullptr;
+        if (arr == nullptr) return;
+        for (const auto& item : arr->items) {
+            const auto* sv = resolve(&item);
+            if (const auto* st = sv ? std::get_if<foundation::objects::Stream>(&sv->v) : nullptr) {
+                auto der = DecodeStreamBody(*st);
+                if (!der.empty()) fn(std::move(der));
+            }
+        }
+    };
+    each("CRLs", [&](std::vector<std::byte> der) { crls.push_back(std::move(der)); });
+    each("OCSPs", [&](std::vector<std::byte> der) { ocsps.push_back(std::move(der)); });
+    each("Certs", [&](std::vector<std::byte> der) { certs.push_back(std::move(der)); });
 }
 
 void Document::RemoveSignatureInternal(const std::string& field_name,

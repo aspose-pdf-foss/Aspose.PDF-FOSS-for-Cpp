@@ -309,6 +309,15 @@ bool VerifyCertificateSignature(const der::Certificate& cert, const der::Certifi
     }
 }
 
+bool VerifySignedData(const der::Certificate& key, std::span<const std::byte> alg_der,
+                      std::span<const std::byte> message, std::span<const std::byte> signature) {
+    try {
+        return VerifyWithAlgorithm(key, alg_der, message, signature);
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
 CmsInfo ReadCms(std::span<const std::byte> cms) {
     CmsInfo info;
     try {
@@ -321,13 +330,26 @@ CmsInfo ReadCms(std::span<const std::byte> cms) {
             if (sd[i].tag == 0xA0)
                 for (const Node& c : Children(sd[i]))
                     if (c.tag == 0x30) info.certificates.push_back(der::ParseCertificate(c.whole));
+            if (sd[i].tag == 0xA1)  // crls: CertificateList choices
+                for (const Node& c : Children(sd[i]))
+                    if (c.tag == 0x30) info.crls.push_back(Copy(c.whole));
             if (sd[i].tag == 0x31 && !Children(sd[i]).empty()) {
                 const auto si = Children(Children(sd[i]).front());
                 if (si.size() > 3 && si[3].tag == 0xA0)
                     for (const Node& attr : Children(si[3])) {
                         const auto a = Children(attr);
-                        if (a.size() == 2 && Oid(a[0]) == "1.2.840.113549.1.9.5" && !Children(a[1]).empty())
+                        if (a.size() != 2 || Children(a[1]).empty()) continue;
+                        const std::string oid = Oid(a[0]);
+                        if (oid == "1.2.840.113549.1.9.5") {
                             info.signing_time = der::TimeString(Children(a[1]).front());
+                        } else if (oid == "1.2.840.113583.1.1.8") {
+                            // RevocationInfoArchival { crl [0], ocsp [1], other [2] }
+                            for (const Node& part : Children(Children(a[1]).front())) {
+                                if (part.tag != 0xA0 && part.tag != 0xA1) continue;
+                                for (const Node& item : Children(der::ReadOne(part.content)))
+                                    (part.tag == 0xA0 ? info.crls : info.ocsp_responses).push_back(Copy(item.whole));
+                            }
+                        }
                     }
             }
         }
@@ -355,6 +377,7 @@ ChainCheck VerifyChain(const der::Certificate& leaf, const std::vector<der::Cert
     const der::Certificate* cur = &leaf;
     for (int depth = 0; depth < 16; ++depth) {
         r.path.push_back(cur->subject_cn);
+        r.certs.push_back(*cur);
         if (!in_validity(*cur)) {
             r.error = "certificate \"" + cur->subject_cn + "\" is not valid at the signing time";
             return r;
