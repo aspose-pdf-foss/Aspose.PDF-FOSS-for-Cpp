@@ -28,6 +28,9 @@
 *.gif       binary
 *.ttf       binary
 *.otf       binary
+# Reference renders. A flat-colour PPM has no NUL byte, so Git's
+# heuristic calls it text and autocrlf corrupts the pixel data.
+*.ppm       binary
 
 # Foundation-primitive raw-bytes corpora.
 *.bin       binary
